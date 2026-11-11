@@ -69,7 +69,7 @@ import { deepMerge } from './layoutModel.js';
  */
 
 export const PT_MM = 25.4 / 72;
-const RULES = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'H10', 'H11', 'H12'];
+const RULES = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'H10', 'H11', 'H12', 'H13'];
 const CRITERIA = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'];
 
 export const SCORING_DEFAULTS = {
@@ -98,6 +98,8 @@ export const SCORING_DEFAULTS = {
         H11: { enabled: true },
         // sichtbarer Motivanteil ≥ config.minMotifVisible
         H12: { enabled: true },
+        // Logo (roles): unbeschnitten, im Satzspiegel (inTypeArea), Abstand ≥ minGap zum Hauptmotiv
+        H13: { enabled: true, minGap: 1, tolerance: 0.1, inTypeArea: true, roles: ['logo'] },
     },
     weights: { S1: 2, S2: 1, S3: 1, S4: 1, S5: 1, S6: 1, S7: 1, S8: 1, S9: 1, S10: 0.5 },
     alignment: {
@@ -529,6 +531,29 @@ function checkRules(P, scene, sc) {
             if (!(min > 0) || im.role !== 'image') continue;
             if (im.motifShare == null) { skipped.push({ rule: 'H12', ids: [im.id], reason: 'no motif mask (motifFullArea)' }); continue; }
             if (im.motifShare < min - 1e-3) v('H12', im.id, `${rd(im.motifShare * 100, 0)} % of motif visible < ${rd(min * 100, 0)} %`);
+        }
+    }
+
+    if (on('H13')) {
+        const { minGap = 1, tolerance: tol = 0.1, inTypeArea = true, roles = ['logo'] } = R.H13;
+        const main = mainImage(P);
+        for (const im of P.images) {
+            if (!roles.includes(im.role)) continue;
+            // ohne Maske: ganzes Bild muss sichtbar sein
+            const ib = boundsToRect(im.imageBounds || im.frame), vis = im.visible;
+            const cut = im.motifShare != null ? im.motifShare < 1 - 1e-3
+                : !vis || vis.top > ib.top + tol || vis.left > ib.left + tol || vis.bottom < ib.bottom - tol || vis.right < ib.right - tol;
+            if (cut) v('H13', im.id, `${im.role} cut${im.motifShare != null ? ` (${rd(im.motifShare * 100, 0)} % visible)` : ''}`);
+            const box = im.motifBox || vis;
+            if (inTypeArea && box) {
+                const over = [ta.top - box.top, ta.left - box.left, box.bottom - ta.bottom, box.right - ta.right];
+                if (over.some(x => x > tol)) v('H13', im.id, `${im.role} outside type area, overhang [t,l,b,r] ${over.map(x => rd(Math.max(0, x), 2)).join(', ')} mm`);
+            }
+            if (main && main !== im && box && main.motifBox && rectDistance(box, main.motifBox) < minGap) {
+                let d = Infinity;
+                for (const a of im.motif.length ? im.motif : [box]) for (const b of main.motif) d = Math.min(d, rectDistance(a, b));
+                if (d < minGap - 1e-6) v('H13', [im.id, main.id], `${im.role} closer than ${minGap} mm to motif (${rd(d, 2)} mm)`);
+            }
         }
     }
     return { violations, skipped };
@@ -1166,6 +1191,16 @@ export function placeImageData(mask, feat, geometry) {
         motifFullArea: placed ? placed.cells.reduce((s, c) => s + area(c.rect), 0) : null,
         features: feat?.motif ? placeFeatures(feat, placement, { maxEdges: 12 }) : null,
     };
+}
+
+/**
+ * Optisches Gewicht und Schwerpunkt je Element einer Szene (wie S4/S5) – für
+ * die Vorauswahl von Logo-Positionen im Solver.
+ * @returns {Array<{id, role:string, w:number, c:number[]}>}
+ */
+export function sceneWeights(scene) {
+    const sc = scoringConfig(scene.config || {});
+    return weights(prepare(scene, sc), sc);
 }
 
 /** Hauptfunktion für den Solver (gleich scoreLayout). */

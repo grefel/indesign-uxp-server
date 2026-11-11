@@ -9,7 +9,7 @@ import { loadConfig, deepMerge } from '../src/utils/layoutModel.js';
 import {
     solverConfig, measurePlan, planMeasureJobs, batchJobs, mergeMeasurements, plannedSizes, textVariants, pickVariants, placeLines, imageNorm, imageSetups,
     buildProblem, buildScene, solve, selectDiverse, layoutDistance, motifPolygon, polygonJobs, applyPolygonResult,
-    toSpec, validateSpec, compareApplied, evaluate, rng,
+    toSpec, validateSpec, compareApplied, evaluate, rng, logoInfo,
 } from '../src/utils/layoutSolver.js';
 import { PT_MM, zBefore, scoreLayout } from '../src/utils/layoutScore.js';
 
@@ -335,6 +335,75 @@ test('polygonJobs + applyPolygonResult: Job für Fast-Kandidaten, Ergebnis über
     assert.equal(t2.frame[0], Math.min(...ys));
     evaluate(c2, P);
     assert.equal(typeof c2.valid, 'boolean');
+});
+
+// Logo 14,2 × 13,9 mm rechts im Rand (wie testArtikel_kleiner), 258 ppi → höchstens 1,29-fach
+const LOGO = { id: 1184, role: 'logo', kind: 'graphic', bounds: [33.5, 58.75, 47.4, 72.95], image: { id: 1178, bounds: [33.5, 58.75, 47.4, 72.95], px: [144, 141], effPpi: [258, 258], minPpi: 200, path: 'logo.png' } };
+/** Logo-Maske: Rahmen mit 10 % weißem Rand, Motiv füllt den Rest. */
+function logoMask() {
+    const n = 10, cells = [];
+    for (let r = 1; r < n - 1; r++) for (let c = 1; c < n - 1; c++) cells.push([r, c, c / n, r / n, (c + 1) / n, (r + 1) / n]);
+    return { cols: n, rows: n, cells, pixelWidth: 144, pixelHeight: 141 };
+}
+const PL = buildProblem({ ...MODEL, items: [...MODEL.items, LOGO] }, MEAS, { mask: fakeMask(), feat: FEAT, ink: 0.6 }, config, sc, new Map([[1184, { mask: logoMask(), feat: null, ink: 0.8 }]]));
+let RLOGO;
+
+test('logoInfo: Tintenbox aus der Maske, Skalierungen bis minPpi', () => {
+    const L = PL.logos[0];
+    assert.equal(PL.logos.length, 1);
+    assert.ok(Math.abs(L.ink.left - (58.75 + 1.42)) < 0.01 && Math.abs(L.ink.right - (72.95 - 1.42)) < 0.01, JSON.stringify(L.ink));
+    assert.deepEqual(L.scales, [1, 0.85, 0.7, 1.15]);
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [220, 220] } }, null, config, sc).scales, [1, 0.85, 0.7]);
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [150, 150] } }, null, config, sc).scales, [0.7]);
+    // keine Stufe reicht: so weit verkleinern, dass minPpi erreicht wird
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [120, 120] } }, null, config, sc).scales, [0.6]);
+    // ohne Maske: sichtbarer Bildbereich
+    assert.equal(logoInfo(LOGO, null, config, sc).ink.left, 58.75);
+});
+
+test('solve mit Logo: jedes Ergebnis hat das Logo im Satzspiegel, frei von Text und Motiv, ≥ 200 ppi, gültig', () => {
+    RLOGO = solve(PL, sc);
+    const s = RLOGO.stats;
+    assert.ok(s.valid > 0, JSON.stringify(s));
+    assert.ok(s.logoScored > 0);
+    const g = 2.5;
+    const dist = (a, b) => Math.hypot(Math.max(0, a.left - b.right, b.left - a.right), Math.max(0, a.top - b.bottom, b.top - a.bottom));
+    for (const c of RLOGO.valid) {
+        assert.equal(c.logos.length, 1);
+        const lg = c.logos[0];
+        assert.ok(lg.ink.left >= 5 - 0.06 && lg.ink.top >= 5 - 0.06 && lg.ink.right <= 70 + 0.06 && lg.ink.bottom <= 55 + 0.06, JSON.stringify(lg.ink));
+        for (const t of c.texts) for (const l of t.lines) if (l.text.trim()) assert.ok(dist(lg.ink, { top: l.top, bottom: l.bottom, left: l.x, right: l.x + l.width }) >= g - 1e-6);
+        for (const m of c.placed.motifRects) assert.ok(dist(lg.ink, m) >= g - 1e-6);
+        assert.ok(lg.s <= 258 / 200 + 1e-6 && Math.min(...lg.effPpi) >= 200);
+        const r = scoreLayout(buildScene(c, PL));
+        assert.equal(r.valid, true, JSON.stringify(r.violations));
+        assert.ok(buildScene(c, PL).images.some(im => im.role === 'logo'));
+    }
+    const again = solve(PL, sc);
+    assert.equal(again.stats.valid, s.valid);
+});
+
+test('Logo: Spec mit zOrder front, Vielfalt über Logo-Position', () => {
+    const page = { top: 0, left: 0, bottom: 60, right: 75 };
+    const sel = selectDiverse(RLOGO.valid, 3, { ...sc.diversity, page });
+    assert.equal(sel.length, 3);
+    const spec = JSON.parse(JSON.stringify(toSpec(sel[0], PL, 'c1')));
+    validateSpec(spec);
+    const lg = spec.images.find(i => i.id === 1184);
+    assert.equal(lg.zOrder, 'front');
+    assert.equal(spec.images.find(i => i.id === 361).zOrder, undefined);
+    assert.ok(spec.params.logo);
+    // ohne Logo in beiden Kandidaten zählt das Merkmal nicht
+    const a = { ...RESULT.valid[0], _feat: null }, b = { ...RESULT.valid[1], _feat: null };
+    assert.equal(layoutDistance(a, b, { page }), layoutDistance(a, b, { page, weights: { ...sc.diversity.weights, logoCell: 0 } }));
+});
+
+test('Logo fest (weder verschiebbar noch skalierbar) und außerhalb des Satzspiegels: kein Kandidat', () => {
+    const cfg = deepMerge(config, { roles: { logo: { allow: { move: false, scale: false } } } });
+    const P2 = buildProblem({ ...MODEL, items: [...MODEL.items, LOGO] }, MEAS, { mask: fakeMask(), feat: FEAT, ink: 0.6 }, cfg, sc);
+    const r = solve(P2, sc);
+    assert.equal(r.stats.valid, 0);
+    assert.ok(r.stats.logoNoRoom > 0);
 });
 
 test('rng: deterministisch', () => {

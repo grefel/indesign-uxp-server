@@ -14,7 +14,7 @@
 import { boundsToRect, intersectRect, rectDistance, unionRect, rectToArray } from './imageMask.js';
 import { makeMappers } from './imageFeatures.js';
 import { deepMerge } from './layoutModel.js';
-import { scoreLayout, scoringConfig, colorInk, placeImageData, zBefore, leadRole, PT_MM } from './layoutScore.js';
+import { scoreLayout, scoringConfig, colorInk, placeImageData, zBefore, leadRole, sceneWeights, PT_MM } from './layoutScore.js';
 
 export const SOLVER_DEFAULTS = {
     measure: {
@@ -48,11 +48,16 @@ export const SOLVER_DEFAULTS = {
     // Höchstzahl bewerteter Kandidaten (Rest geschichtet per seed gezogen)
     budget: 4000,
     polygon: { enabled: true, maxShapes: 24, gap: 1.5, minWidth: 12, slice: 0.5 },
+    // Logos (Rollen roles) nach der Bewertung ohne Logo setzen: Skalierung gegenüber dem Original (≤ minPpi),
+    // Abstand zu Text und Motiv (Modulname oder mm); für die refine besten Kandidaten und je Topologie die
+    // perTopology besten je bis zu maxPlacements Positionen (vorsortiert nach Balance) voll bewerten
+    // maskGrid: gröberes Raster als beim Hauptbild – Logo-Zellen gehen paarweise in S2/S6 ein
+    logo: { roles: ['logo'], scales: [1, 0.85, 0.7, 1.15], gap: 'gap', refine: 120, perTopology: 20, maxPlacements: 10, maskGrid: 24 },
     // Auswahl: bester Kandidat, dann maximal verschiedene Merkmale unter Score ≥ minScore × bester; erreicht dort
     // keiner minDistance (Merkmals-Distanz 0..1), der beste ≥ fallbackScore × bester, der sie erreicht
     diversity: {
         minScore: 0.9, fallbackScore: 0.8, minDistance: 0.5,
-        weights: { arrangement: 0.3, topology: 0.05, imageCell: 0.15, imageSize: 0.15, bleed: 0.1, textColumns: 0.1, order: 0.05, priceRel: 0.05, priceCol: 0.05, polygon: 0.05 },
+        weights: { arrangement: 0.3, topology: 0.05, imageCell: 0.15, imageSize: 0.15, bleed: 0.1, textColumns: 0.1, order: 0.05, priceRel: 0.05, priceCol: 0.05, polygon: 0.05, logoCell: 0.1 },
     },
     seed: 1,
 };
@@ -493,6 +498,9 @@ export function placeSetupImage(setup, P) {
 
 /** Rechteck einer Zeile. */
 const lineRect = l => ({ top: l.top, bottom: l.bottom, left: l.x, right: l.x + l.width });
+const visLines = t => t.lines.filter(l => String(l.text).trim() !== '');
+/** Versalhöhe einer Textvariante in mm. */
+const capOf = (T, tv) => (T.metrics?.cap ? T.metrics.cap * tv.pt / T.ref : tv.pt * PT_MM * 0.7);
 
 function blockBox(lines) {
     return unionRect(lines.filter(l => String(l.text).trim() !== '').map(lineRect));
@@ -565,7 +573,6 @@ export function candidatesForSetup(setup, P, sc, out, stats) {
     const price = freeEls[0] || null;
     const ptv = price ? price.tvs[0] : null;
     const pw = ptv ? ptv.maxW + 0.2 : 0;
-    const capOf = (T, tv) => (T.metrics?.cap ? T.metrics.cap * tv.pt / T.ref : tv.pt * PT_MM * 0.7);
     // Preis-Anker vor der Headline (Z-Muster) gar nicht erst erzeugen (H11)
     const scoring = scoringConfig(P.config);
     const lead = scoring.rules.H11?.enabled === false ? null : leadRole(P.config.roles);
@@ -685,6 +692,7 @@ export function buildScene(cand, P) {
         });
     }
     for (const fx of P.fixedImages || []) images.push(fx);
+    for (const lg of cand.logos || []) images.push(logoSceneImage(P.logos.find(L => L.id === lg.id), lg, P));
     return { format: P.fmt, config: P.config, elements, images };
 }
 
@@ -744,6 +752,8 @@ export function layoutFeatures(c, page) {
         f.priceRel = pr.box.top >= de.box.bottom - 0.5 && xo ? 'below' : pr.box.bottom <= de.box.top + 0.5 && xo ? 'above' : pr.box.left >= de.box.right - 0.5 ? 'right' : pr.box.right <= de.box.left + 0.5 ? 'left' : 'other';
     } else f.priceRel = null;
     f.priceCol = pr ? third((pr.box.left + pr.box.right) / 2, page.left, page.right) : null;
+    const lg = c.logos?.[0]?.ink;
+    f.logoCell = lg ? `${third((lg.left + lg.right) / 2, page.left, page.right)}${third((lg.top + lg.bottom) / 2, page.top, page.bottom)}` : null;
     c._feat = f;
     return f;
 }
@@ -759,6 +769,8 @@ export function layoutDistance(a, b, { page = null, weights = SOLVER_DEFAULTS.di
     let acc = 0, ws = 0;
     for (const [k, w] of Object.entries(weights)) {
         if (!(w > 0)) continue;
+        // Merkmal nur mit Logo: ohne Logo in beiden zählt es nicht
+        if (k === 'logoCell' && A[k] == null && B[k] == null) continue;
         let d;
         if (k === 'arrangement' && A[k] != null && B[k] != null) d = Math.min(1, Math.abs(((A[k] - B[k] + 540) % 360) - 180) / 90);
         else if (k === 'imageCell' && A.imageCell && B.imageCell) d = ((A.imageCell[0] !== B.imageCell[0]) + (A.imageCell[1] !== B.imageCell[1])) / 2;
@@ -908,6 +920,197 @@ export function applyPolygonResult(cand, elId, job, res) {
     return { ...cand, texts, params: { ...cand.params, polygon: elId } };
 }
 
+// ------------------------------------------------------------------ Logo
+
+/** Zusammenhängende Maskenzellen je Rasterzeile zu einem Lauf vereinigen (gleiche Fläche, weniger Rechtecke). */
+export function mergeMaskRows(mask) {
+    if (!mask?.cells?.length) return mask;
+    const runs = [];
+    for (const c of [...mask.cells].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+        const l = runs[runs.length - 1];
+        if (l && l.cell[0] === c[0] && l.cell[1] + l.n === c[1]) { l.cell[4] = c[4]; l.n++; } else runs.push({ cell: [...c], n: 1 });
+    }
+    return { ...mask, cells: runs.map(r => r.cell) };
+}
+
+/**
+ * Logo aus dem Modell: Tintenbox (Motiv-BBox der Maske, sonst sichtbarer Bildbereich)
+ * in Seiten-mm und erlaubte Skalierungen (≤ effektive ppi / minPpi).
+ * @param {object} it Modell-Item mit image
+ * @param {{mask?, feat?, ink?}|undefined} data Bilddaten der Logo-Datei
+ */
+export function logoInfo(it, data, config, sc) {
+    const allow = config.roles?.[it.role]?.allow || {};
+    const fr = boundsToRect(it.bounds), ib = boundsToRect(it.image.bounds);
+    const flip = String(it.image.flip || '').toUpperCase();
+    const mask = mergeMaskRows(data?.mask) || null;
+    const norm = mask || data?.feat ? imageNorm(mask, data.feat, { flipH: /HORIZONTAL|BOTH/.test(flip), flipV: /VERTICAL|BOTH/.test(flip) }) : null;
+    const vis = intersectRect(fr, ib) || ib;
+    const iw = ib.right - ib.left, ih = ib.bottom - ib.top;
+    const [mt, ml, mb, mr] = norm ? norm.motif : [0, 0, 1, 1];
+    const ink = intersectRect({ top: ib.top + mt * ih, left: ib.left + ml * iw, bottom: ib.top + mb * ih, right: ib.left + mr * iw }, vis) || vis;
+    const minPpi = it.image.minPpi ?? allow.minPpi ?? config.minPpi ?? 200;
+    const ppi = Array.isArray(it.image.effPpi) ? Math.min(...it.image.effPpi) : null;
+    const maxScale = ppi ? ppi / minPpi : Infinity;
+    let scales = allow.scale ? sc.logo.scales.filter(s => s <= maxScale + 1e-6) : [1];
+    // schon im Original unter minPpi: so weit verkleinern, dass es reicht
+    if (!scales.length) scales = [Math.floor(maxScale * 100) / 100];
+    return {
+        id: it.id, role: it.role, move: allow.move !== false, frame: fr, ib, ink, scales,
+        effPpi: Array.isArray(it.image.effPpi) ? it.image.effPpi : null,
+        mask, feat: data?.feat || null, inkLevel: data?.ink ?? null, flip: it.image.flip || '',
+        // Anteil der Tintenbox, den das Motiv bedeckt (Gewicht für die Balance)
+        fill: norm ? clamp01(norm.cellsArea / Math.max(1e-9, (mr - ml) * (mb - mt))) : 1,
+        cache: new Map(),
+    };
+}
+
+/** Logo mit Skalierung s, Tintenbox oben links bei (x, y). */
+function placeLogo(L, s, x, y, slot) {
+    const tf = r => [y + (r.top - L.ink.top) * s, x + (r.left - L.ink.left) * s, y + (r.bottom - L.ink.top) * s, x + (r.right - L.ink.left) * s].map(v => rd(v, 3));
+    return {
+        id: L.id, role: L.role, s, slot,
+        ink: { top: y, left: x, bottom: y + (L.ink.bottom - L.ink.top) * s, right: x + (L.ink.right - L.ink.left) * s },
+        frame: tf(L.frame), imageBounds: tf(L.ib),
+        effPpi: L.effPpi ? L.effPpi.map(v => rd(v / s, 0)) : null,
+    };
+}
+
+/** Szenen-Bild eines platzierten Logos; Maske und Merkmale je Platzierung gecacht. */
+function logoSceneImage(L, lg, P) {
+    const key = `${lg.frame.join(',')}|${lg.imageBounds.join(',')}`;
+    let d = L.cache.get(key);
+    if (!d) {
+        d = L.mask || L.feat ? placeImageData(L.mask, L.feat, { imageBounds: lg.imageBounds, frameBounds: lg.frame, pageBounds: P.fmt.page.bounds, flip: L.flip }) : {};
+        L.cache.set(key, d);
+    }
+    return { id: L.id, role: L.role, frame: lg.frame, imageBounds: lg.imageBounds, effPpi: lg.effPpi, ...d, ...(typeof L.inkLevel === 'number' ? { ink: L.inkLevel } : {}) };
+}
+
+/**
+ * Logo-Positionen auf Gestaltungslinien: senkrecht Satzspiegel-, Textspalten- und
+ * Motivkanten, waagerecht Satzspiegel, Versalhöhe und letzte Grundlinie je Text,
+ * Motiv oben/unten, Standlinie. Tintenbox im Satzspiegel, Abstand ≥ logo.gap
+ * zu Textzeilen, Motiv und schon gesetzten Logos.
+ */
+export function logoPlacements(cand, L, P, sc) {
+    const TA = boundsToRect(P.fmt.typeArea);
+    const g = moduleMm(P.fmt, sc.logo.gap), tol = 0.05;
+    const texts = cand.texts.filter(t => t.box);
+    const lines = texts.flatMap(t => visLines(t).map(lineRect));
+    const pl = cand.placed;
+    const mRects = pl?.motifRects || [], mb = pl?.motifBox || null;
+    const others = (cand.logos || []).map(o => o.ink);
+    const clear = R => {
+        if (R.left < TA.left - tol || R.top < TA.top - tol || R.right > TA.right + tol || R.bottom > TA.bottom + tol) return false;
+        const near = r => rectDistance(R, r) < g - 1e-6;
+        if (lines.some(near) || others.some(near)) return false;
+        return !(mb && near(mb) && mRects.some(near));
+    };
+    const stack = texts.filter(t => !t.fixed);
+    const u = unionRect(stack.map(t => t.box));
+    const capTops = [], baselines = [];
+    for (const t of stack) {
+        const vis = visLines(t);
+        if (!vis.length || !t.tv) continue;
+        capTops.push([`cap:${t.role}`, vis[0].baseline - capOf(P.byId.get(t.id), t.tv)]);
+        baselines.push([`base:${t.role}`, vis[vis.length - 1].baseline]);
+    }
+    const out = [], seen = new Set();
+    for (const s of L.scales) {
+        const w = (L.ink.right - L.ink.left) * s, h = (L.ink.bottom - L.ink.top) * s;
+        let xs = [['orig', L.ink.left]], ys = [['orig', L.ink.top]];
+        if (L.move) {
+            xs = [['taL', TA.left], ['taR', TA.right - w]];
+            if (u) xs.push(['colL', u.left], ['colR', u.right - w]);
+            if (mb) xs.push(['motifL', mb.left], ['motifR', mb.right - w]);
+            ys = [['taT', TA.top], ['taB', TA.bottom - h], ...capTops, ...baselines.map(([n, v]) => [n, v - h])];
+            if (mb) ys.push(['motifT', mb.top], ['motifB', mb.bottom - h]);
+            if (pl?.ground != null) ys.push(['ground', pl.ground - h]);
+        }
+        for (const [xn, x] of xs) for (const [yn, y] of ys) {
+            const k = `${s}|${rd(x, 1)}|${rd(y, 1)}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            if (clear({ left: x, top: y, right: x + w, bottom: y + h })) out.push(placeLogo(L, s, x, y, `${xn}/${yn}`));
+        }
+    }
+    return out;
+}
+
+/**
+ * Vorauswahl: Positionen nach Balance-Abweichung mit Logo (wie S5) sortiert,
+ * dann reihum je Position (slot) die nächstbeste Skalierung, höchstens max.
+ */
+export function orderLogoPlacements(cand, L, opts, P, max = Infinity) {
+    if (opts.length <= 1) return opts;
+    const scc = scoringConfig(P.config);
+    let w = 0, sx = 0, sy = 0;
+    for (const e of sceneWeights(buildScene(cand, P))) { w += e.w; sx += e.c[0] * e.w; sy += e.c[1] * e.w; }
+    const pb = boundsToRect(P.fmt.page.bounds), PW = pb.right - pb.left, PH = pb.bottom - pb.top;
+    const tx = pb.left + scc.balance.center[0] * PW, ty = pb.top + scc.balance.center[1] * PH;
+    const [mx, my] = scc.balance.maxDistance;
+    const ink = L.inkLevel ?? scc.hierarchy.imageInk;
+    const ranked = opts.map(o => {
+        const a = L.fill * area(o.ink) * ink;
+        const cx = (sx + a * (o.ink.left + o.ink.right) / 2) / (w + a), cy = (sy + a * (o.ink.top + o.ink.bottom) / 2) / (w + a);
+        return { o, d: Math.hypot((cx - tx) / PW / mx, (cy - ty) / PH / my) };
+    }).sort((a, b) => a.d - b.d);
+    const bySlot = new Map();
+    for (const { o } of ranked) { if (!bySlot.has(o.slot)) bySlot.set(o.slot, []); bySlot.get(o.slot).push(o); }
+    const lists = [...bySlot.values()], out = [];
+    for (let r = 0; out.length < max && lists.some(l => l.length > r); r++) {
+        for (const l of lists) if (l.length > r && out.length < max) out.push(l[r]);
+    }
+    return out;
+}
+
+/** Kandidat mit zusätzlichem Logo (neues Objekt, Bewertung und Merkmale neu). */
+function withLogo(cand, lg) {
+    const { _feat, ...rest } = cand;
+    return { ...rest, logos: [...(cand.logos || []), lg], params: { ...cand.params, logo: [cand.params?.logo, lg.slot].filter(Boolean).join('+') } };
+}
+
+/** Hat jedes Logo mindestens eine Position? */
+export function logoRoom(cand, P, sc) {
+    return (P.logos || []).every(L => logoPlacements(cand, L, P, sc).length > 0);
+}
+
+/**
+ * Logos in bewertete Kandidaten setzen: die refine besten und je Topologie die
+ * perTopology besten; je Logo nacheinander die vorsortierten Positionen voll
+ * bewerten, die beste gültige bleibt. Kandidaten ohne gültige Position entfallen.
+ */
+export function refineLogos(cands, P, sc, stats = {}) {
+    if (!P.logos?.length) return cands;
+    const S = sc.logo;
+    const sorted = [...cands].sort((a, b) => b.score - a.score);
+    const pick = new Set(sorted.slice(0, S.refine));
+    const perTopo = new Map();
+    for (const c of sorted) {
+        const n = perTopo.get(c.setup.topo) || 0;
+        if (n < S.perTopology) { pick.add(c); perTopo.set(c.setup.topo, n + 1); }
+    }
+    stats.logoScored ??= 0;
+    stats.logoNoFit ??= 0;
+    const out = [];
+    for (const c of sorted.filter(x => pick.has(x))) {
+        let cur = c;
+        for (const L of P.logos) {
+            let best = null;
+            for (const o of orderLogoPlacements(cur, L, logoPlacements(cur, L, P, sc), P, S.maxPlacements)) {
+                const lc = evaluate(withLogo(cur, o), P);
+                stats.logoScored++;
+                if (lc.valid && (!best || lc.score > best.score)) best = lc;
+            }
+            cur = best;
+            if (!cur) break;
+        }
+        if (cur) out.push(cur); else stats.logoNoFit++;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------------ Problem
 
 /** Stil eines Modell-Elements im Scorer-Format. */
@@ -930,8 +1133,9 @@ export function sceneStyle(style, colors) {
  * @param {object|null} imageData { mask, feat, ink } des Hauptbildes
  * @param {object} config aufgelöste Projekt-Konfiguration
  * @param {object} sc solverConfig()
+ * @param {Map<number, {mask, feat, ink}>} [logoData] Bilddaten je Logo-Item-id
  */
-export function buildProblem(model, meas, imageData, config, sc) {
+export function buildProblem(model, meas, imageData, config, sc, logoData = new Map()) {
     const fmt = model.format;
     const texts = [];
     const byId = new Map();
@@ -973,7 +1177,8 @@ export function buildProblem(model, meas, imageData, config, sc) {
             norm: imageNorm(imageData.mask, imageData.feat, { flipH, flipV }),
         };
     }
-    return { fmt, config, texts, byId, img, imageItemIds: graphics.map(g => g.id) };
+    const logos = model.items.filter(i => i.image && sc.logo.roles.includes(i.role)).map(it => logoInfo(it, logoData.get(it.id), config, sc));
+    return { fmt, config, texts, byId, img, logos, imageItemIds: graphics.map(g => g.id) };
 }
 
 /**
@@ -983,6 +1188,7 @@ export function buildProblem(model, meas, imageData, config, sc) {
 export function solve(P, sc) {
     const t0 = Date.now();
     const stats = { setups: 0, motifHidden: 0, generated: 0, leadOrder: 0, prefiltered: 0, scored: 0, valid: 0, noVariant: 0 };
+    if (P.logos?.length) Object.assign(stats, { logoNoRoom: 0, logoScored: 0, logoNoFit: 0 });
     const setups = imageSetups(P, sc);
     stats.setups = setups.length;
     stats.motifHidden = setups.motifHidden || 0;
@@ -997,7 +1203,10 @@ export function solve(P, sc) {
         for (const c of raw) {
             const bad = prefilter(c, P, { minGap, lead, rowOverlap: scoring.readingFlow.rowOverlap });
             const ids = Object.keys(bad);
-            if (!ids.length) { pass.push(c); continue; }
+            if (!ids.length) {
+                if (logoRoom(c, P, sc)) pass.push(c); else stats.logoNoRoom++;
+                continue;
+            }
             // Fast-Kandidat: nur ein umbrechbarer Text kollidiert mit dem Motiv
             if (sc.polygon.enabled && ids.length === 1 && bad[ids[0]].every(x => x === 'motif')) {
                 const T = P.byId.get(Number(ids[0]));
@@ -1022,7 +1231,7 @@ export function solve(P, sc) {
     }
     for (const c of pool) evaluate(c, P);
     stats.scored = pool.length;
-    const valid = pool.filter(c => c.valid && typeof c.score === 'number');
+    const valid = refineLogos(pool.filter(c => c.valid && typeof c.score === 'number'), P, sc, stats);
     stats.valid = valid.length;
     stats.ms = Date.now() - t0;
     return { valid, near, stats, setups };
@@ -1056,7 +1265,7 @@ export function polygonJobs(near, P, sc) {
  * { id, topology, score, breakdown, params,
  *   texts: [{ id, role, frame:[t,l,b,r], shape?:[[x,y]…], pointSize, leading, leadingAuto, hyphenation, noBreak?,
  *             predicted:{ lines:[text…], firstBaseline, lastBaseline } }],
- *   images: [{ id, frame:[t,l,b,r], imageBounds:[t,l,b,r], effPpi }] }
+ *   images: [{ id, role, frame:[t,l,b,r], imageBounds:[t,l,b,r], effPpi, zOrder?:'front', scale? }] }
  */
 export function toSpec(cand, P, id) {
     const texts = cand.texts.filter(t => !t.fixed).map(t => {
@@ -1071,7 +1280,9 @@ export function toSpec(cand, P, id) {
         if (T?.keep) o.noBreak = true;
         return o;
     });
-    const images = cand.setup.image && P.img ? [{ id: P.img.id, ...cand.setup.image }] : [];
+    const images = cand.setup.image && P.img ? [{ id: P.img.id, role: 'image', ...cand.setup.image }] : [];
+    // zOrder front: vor die Texte (Hauptbild kommt nach hinten)
+    for (const lg of cand.logos || []) images.push({ id: lg.id, role: lg.role, zOrder: 'front', frame: lg.frame, imageBounds: lg.imageBounds, effPpi: lg.effPpi, scale: lg.s });
     const bd = cand.breakdown ? Object.fromEntries(Object.entries(cand.breakdown).map(([k, b]) => [k, b.v])) : null;
     return {
         id, topology: cand.setup.topo, score: rd(cand.score, 3), breakdown: bd,

@@ -20,7 +20,7 @@ import { getImageFeatures } from '../utils/imageFeatures.js';
 import { scoringConfig, leadRole, SOURCE_LABEL } from '../utils/layoutScore.js';
 import {
     solverConfig, measurePlan, planMeasureJobs, batchJobs, mergeMeasurements, buildProblem, solve,
-    polygonJobs, applyPolygonResult, prefilter, evaluate, selectDiverse, toSpec, validateSpec, compareApplied,
+    polygonJobs, applyPolygonResult, prefilter, evaluate, refineLogos, selectDiverse, toSpec, validateSpec, compareApplied,
 } from '../utils/layoutSolver.js';
 import { layoutModelCode, buildModel, MEASURE_SNIPPET } from './layoutModelHandlers.js';
 
@@ -197,8 +197,8 @@ export function applyCode(specs, layerNames, hyphProps, { showFirstOnly = true }
                                     const g = d.allGraphics.length ? d.allGraphics[0] : null;
                                     if (!g) throw new Error('frame contains no graphic');
                                     g.geometricBounds = im.imageBounds;
-                                    // Bild mit (weißem) Hintergrund hinter die Texte, Text darf in freie Bildflächen ragen
-                                    d.sendToBack();
+                                    // Bild mit (weißem) Hintergrund hinter die Texte, Text darf in freie Bildflächen ragen; Logo davor
+                                    if (im.zOrder === 'front') d.bringToFront(); else d.sendToBack();
                                     let eppi = null;
                                     try { eppi = g.effectivePpi; } catch (e) {}
                                     res.images.push({ sourceId: im.id, id: d.id, effPpi: eppi, frame: d.geometricBounds.map(__r), imageBounds: g.geometricBounds.map(__r) });
@@ -307,7 +307,8 @@ function pickSourceLayer(res, config, explicit, prefix) {
 
 function compactResult(spec, layer, applied) {
     const t = Object.fromEntries(spec.texts.map(x => [x.role, x]));
-    const im = spec.images[0];
+    const im = spec.images.find(x => x.zOrder !== 'front');
+    const logos = spec.images.filter(x => x.zOrder === 'front');
     return {
         layer, topology: spec.topology, score: spec.score, breakdown: spec.breakdown,
         params: {
@@ -315,6 +316,7 @@ function compactResult(spec, layer, applied) {
             headline: t.headline ? { pt: t.headline.pointSize, leading: t.headline.leading, width: round(t.headline.frame[3] - t.headline.frame[1]), lines: t.headline.predicted.lines.length } : undefined,
             description: t.description ? { width: round(t.description.frame[3] - t.description.frame[1]), hyphenation: t.description.hyphenation, lines: t.description.predicted.lines.length, polygon: !!t.description.shape || undefined } : undefined,
             image: im ? { frame: im.frame, widthMm: im.widthMm, effPpi: im.effPpi?.[0], motifVisible: im.motifVisible } : undefined,
+            logos: logos.length ? logos.map(x => ({ id: x.id, frame: x.frame, scale: x.scale, effPpi: x.effPpi?.[0] })) : undefined,
         },
         ...(applied ? { deviations: applied } : {}),
     };
@@ -372,6 +374,17 @@ export class LayoutSolverHandlers {
                 try { imageData.ink = await motifInk(file); } catch { /* Default aus Config */ }
                 if (Math.abs(imgItem.rot || 0) > 0.01 || Math.abs(imgItem.image.rot || 0) > 0.01) warnings.push('image is rotated; solver assumes 0°');
             } else if (imgItem) warnings.push('image link missing; image treated as fixed');
+            // Logos: Maske/Merkmale für Tintenbox und Abstände; ohne Datei zählt der sichtbare Bildbereich
+            const logoData = new Map();
+            for (const it of model.items.filter(i => i.image && sc.logo.roles.includes(i.role))) {
+                const file = it.image.path;
+                if (!file || !fs.existsSync(file)) { warnings.push(`logo ${it.id}: link missing; frame used as logo box`); continue; }
+                const d = { mask: null, feat: null, ink: null };
+                try { d.mask = await getMotifMask(file, { grid: sc.logo.maskGrid }); } catch (e) { warnings.push(`logo mask: ${e.message}`); }
+                try { d.feat = await getImageFeatures(file); } catch (e) { warnings.push(`logo features: ${e.message}`); }
+                try { d.ink = await motifInk(file); } catch { /* Default aus Config */ }
+                logoData.set(it.id, d);
+            }
 
             // 3. Messpakete
             const t1 = Date.now();
@@ -394,7 +407,7 @@ export class LayoutSolverHandlers {
 
             // 4. Erzeugen + Bewerten
             const t2 = Date.now();
-            const P = buildProblem(model, meas, imageData, config, sc);
+            const P = buildProblem(model, meas, imageData, config, sc, logoData);
             const out = solve(P, sc);
             timing.solve = Date.now() - t2;
 
@@ -406,7 +419,7 @@ export class LayoutSolverHandlers {
                 if (pj.length) {
                     const r = await ScriptExecutor.executeViaUXP(polygonBatchCode(pj, hyphPropsOf(config)));
                     roundtrips++;
-                    let ok = 0;
+                    const polyValid = [];
                     const rejected = {};
                     const rej = k => { rejected[k] = (rejected[k] || 0) + 1; };
                     if (r?.success) {
@@ -420,14 +433,18 @@ export class LayoutSolverHandlers {
                             const bad = prefilter(c, P, { minGap: H8?.minGap ?? 1, lead, rowOverlap: scoring.readingFlow.rowOverlap });
                             if (Object.keys(bad).length) { rej(`prefilter:${[...new Set(Object.values(bad).flat().map(x => x.split(':')[0]))].join('+')}`); continue; }
                             evaluate(c, P);
-                            if (c.valid) { out.valid.push(c); ok++; } else rej(`rules:${[...new Set(c.violations.map(v => v.rule))].join('+')}`);
+                            if (c.valid) polyValid.push(c); else rej(`rules:${[...new Set(c.violations.map(v => v.rule))].join('+')}`);
                         }
                     } else warnings.push(`polygon measurement failed: ${r?.error}`);
-                    polyStats = { measured: pj.length, valid: ok, rejected, ms: Date.now() - t3 };
+                    const withLogos = refineLogos(polyValid, P, sc, out.stats);
+                    if (withLogos.length < polyValid.length) rejected.logo = polyValid.length - withLogos.length;
+                    out.valid.push(...withLogos);
+                    polyStats = { measured: pj.length, valid: withLogos.length, rejected, ms: Date.now() - t3 };
                 }
             }
             if (!out.valid.length) {
-                return formatErrorResponse(`No valid layout found (${out.stats.generated} generated, ${out.stats.prefiltered} passed prefilter, ${out.stats.scored} scored). Relax config.solver (splits, topologies, measure.minWidth) or check roles.`, op);
+                const logo = P.logos.length ? `; logo: ${out.stats.logoNoRoom} candidates without room, ${out.stats.logoNoFit} without valid position (config.solver.logo.scales/gap)` : '';
+                return formatErrorResponse(`No valid layout found (${out.stats.generated} generated, ${out.stats.prefiltered} passed prefilter, ${out.stats.scored} scored${logo}). Relax config.solver (splits, topologies, measure.minWidth) or check roles.`, op);
             }
             const pb = P.fmt.page.bounds;
             const chosen = selectDiverse(out.valid, count, { ...sc.diversity, page: { top: pb[0], left: pb[1], bottom: pb[2], right: pb[3] } });
@@ -460,7 +477,7 @@ export class LayoutSolverHandlers {
                 if (r?.success) {
                     const tiles = r.done.filter(d => !d.error && fs.existsSync(d.file)).map(d => {
                         const i = layerNames.indexOf(d.layer);
-                        return { file: d.file, title: `${d.layer}  ·  ${specs[i].score}`, subtitle: `${specs[i].topology}${specs[i].params.bleed?.length ? ` bleed ${specs[i].params.bleed.join('+')}` : ''} · ${specs[i].params.anchor} · price ${specs[i].params.price}` };
+                        return { file: d.file, title: `${d.layer}  ·  ${specs[i].score}`, subtitle: `${specs[i].topology}${specs[i].params.bleed?.length ? ` bleed ${specs[i].params.bleed.join('+')}` : ''} · ${specs[i].params.anchor} · price ${specs[i].params.price}${specs[i].params.logo ? ` · logo ${specs[i].params.logo}` : ''}` };
                     });
                     if (tiles.length) contact = await contactSheet(tiles, path.join(dir, `${base}-contact-${stamp}.png`));
                     for (const t of tiles) { try { fs.unlinkSync(t.file); } catch { /* egal */ } }

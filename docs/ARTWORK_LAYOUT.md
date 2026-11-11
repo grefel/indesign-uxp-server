@@ -58,7 +58,9 @@ Alle Längen in mm, Seitenkoordinaten, Rechtecke `[top, left, bottom, right]`. E
 
 ## Regeln und Kriterien
 
-**Harte Regeln** (einzeln abschaltbar unter `scoring.rules`): H1 Übersatz · H2 Text im Satzspiegel (Zeilenbox) · H3 Preis einzeilig · H4 nur erlaubte Stiländerungen gegenüber dem Original · H5 ≥ minPpi · H6 Blitzer, nur an sichtbaren Bildkanten · H7 safeCrop sichtbar · H8 Text ↔ Motiv · H9 Textüberlappung (Glyphen-Boxen) · H10 Strich am Zeilenanfang, kurze Trennung · H11 Lead-Rolle (Headline) zuerst · H12 sichtbarer Motivanteil ≥ `minMotifVisible`.
+**Harte Regeln** (einzeln abschaltbar unter `scoring.rules`): H1 Übersatz · H2 Text im Satzspiegel (Zeilenbox) · H3 Preis einzeilig · H4 nur erlaubte Stiländerungen gegenüber dem Original · H5 ≥ minPpi · H6 Blitzer, nur an sichtbaren Bildkanten · H7 safeCrop sichtbar · H8 Text ↔ Motiv · H9 Textüberlappung (Glyphen-Boxen) · H10 Strich am Zeilenanfang, kurze Trennung · H11 Lead-Rolle (Headline) zuerst · H12 sichtbarer Motivanteil ≥ `minMotifVisible` · H13 Logo unbeschnitten, im Satzspiegel, Abstand ≥ `minGap` zum Hauptmotiv (Text ↔ Logo prüft H8).
+
+**Logos** (Rollen aus `solver.logo.roles`): Der Solver bewertet zuerst ohne Logo und setzt es danach in die besten Kandidaten (`refine` gesamt, `perTopology` je Topologie). Positionen liegen auf Gestaltungslinien – senkrecht Satzspiegel-, Textspalten- und Motivkanten, waagerecht Satzspiegel, Versalhöhe und letzte Grundlinie der Texte, Motivkanten, Standlinie –, in den Skalierungen `scales` bis `minPpi`, mit Abstand `gap` zu Text und Motiv. Je Kandidat werden bis zu `maxPlacements` Positionen (vorsortiert nach Balance, reihum je Position) voll bewertet; die beste gültige bleibt. Kandidaten ohne Platz entfallen schon vor der Bewertung. Beim Anwenden kommt das Logo nach vorn (`zOrder: 'front'`), das Hauptbild nach hinten.
 
 **Score** (Gewichte unter `scoring.weights`): S1 Ausrichtung (bündige Kanten je Element und Achse auf gemeinsamen Linien, Ruhe über Zahl der Fluchtlinien, Abzug für Beinahe-Treffer, Bonus für Wunsch-Ausrichtungen) · S2 Abstands-Rhythmus (Modul) · S3 Gruppierung · S4 Hierarchie (Rangkorrelation optisches Gewicht ↔ Rang) · S5 Balance (Ellipse um die Seitenmitte) · S6 Weißraum (eingeklemmte Lücken, größtes Loch) · S7 Bildanteil (gleitend ab 5 %) · S8 Typografie · S9 Lesefluss (Z-Muster, `readingOrderFlexible`) · S10 Blickrichtung. Fehlen Daten, ist ein Kriterium `null` und fällt aus der Gewichtssumme.
 
@@ -82,8 +84,8 @@ Suche: Parameter `configPath` → Ordner des Dokuments und Elternordner → Env 
 | `test-layout-model.js` | Konfiguration, Rollen, Tabellen, Polygone |
 | `test-image-mask.js` | Maske, Platzierung, Kollision (löscht den Sidecar-Cache des Testbilds) |
 | `test-image-features.js` | synthetische Bilder und Testbild aus `artworker` |
-| `test-layout-score.js` | jede Regel H1–H12, jedes Kriterium S1–S10 |
-| `test-layout-solver.js` | Generator, Anker, Auswahl, Vielfalt (deterministisch per `seed`) |
+| `test-layout-score.js` | jede Regel H1–H13, jedes Kriterium S1–S10 |
+| `test-layout-solver.js` | Generator, Anker, Logo-Platzierung, Auswahl, Vielfalt (deterministisch per `seed`) |
 
 Die übrigen Tests in `tests/` laufen live gegen das aktive Dokument und verändern es.
 

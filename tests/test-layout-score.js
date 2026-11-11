@@ -530,6 +530,28 @@ test('H12: sichtbarer Motivanteil 60 % ungültig, 80 % gültig', () => {
     assert.ok(scoreLayout(no).skipped.some(x => x.rule === 'H12'));
 });
 
+test('H13 Logo: unbeschnitten, im Satzspiegel, Abstand zum Motiv; abschaltbar', () => {
+    const motif = [17, 6, 50, 38];
+    const main = image(10, [12, -3, 55, 40], motif, { features: features(motif) });
+    const logo = (frame, mot, o = {}) => ({ ...image(20, frame, mot, { fullArea: true, ...o }), role: 'logo' });
+    const mk = lg => baseScene({ elements: [text(1, 'headline', 5, 5, [60, 40])], images: [main, lg] });
+    const ok = scoreLayout(mk(logo([40, 50, 50, 60], [40, 50, 50, 60])));
+    assert.ok(!rules(ok).includes('H13'), JSON.stringify(ok.violations));
+    const out = scoreLayout(mk(logo([40, 62, 50, 72], [40, 62, 50, 72])));
+    // dazu H6: Logokante 3 mm vor der Seitenkante
+    assert.deepEqual(rules(out).sort(), ['H13', 'H6']);
+    assert.match(out.violations.find(v => v.rule === 'H13').detail, /outside type area.*2/);
+    // Rahmen schneidet die rechte Hälfte des Logos ab
+    const cut = scoreLayout(mk(logo([40, 50, 50, 55], [40, 50, 50, 60], { imageBounds: [40, 50, 50, 60] })));
+    assert.ok(cut.violations.some(v => v.rule === 'H13' && /cut \(50 % visible\)/.test(v.detail)), JSON.stringify(cut.violations));
+    const near = scoreLayout(mk(logo([40, 38.5, 50, 48.5], [40, 38.5, 50, 48.5])));
+    assert.ok(near.violations.some(v => v.rule === 'H13' && /closer than 1 mm to motif/.test(v.detail)), JSON.stringify(near.violations));
+    assert.deepEqual(rules(near), ['H13']);
+    const off = mk(logo([40, 38.5, 50, 48.5], [40, 38.5, 50, 48.5]));
+    off.config = deepMerge(CONFIG, { scoring: { rules: { H13: false } } });
+    assert.equal(scoreLayout(off).valid, true);
+});
+
 test('allowMotifCut: false meldet angeschnittenes Motiv als H7, true nicht', () => {
     const motif = [17, -5, 50, 38];
     const s = baseScene({ images: [image(10, [12, -3, 55, 40], motif, { features: features(motif, { safe: [20, 10, 45, 30] }) })] });
