@@ -6,7 +6,7 @@
 import assert from 'assert/strict';
 import { loadConfig, buildFormat, deepMerge, validateConfig } from '../src/utils/layoutModel.js';
 import {
-    scoreLayout, scoreScene, checkHardRules, scoringConfig, colorInk, spearman, parseAnchor, placeImageData, rect, PT_MM, originalPairing,
+    scoreLayout, scoreScene, checkHardRules, scoringConfig, colorInk, spearman, parseAnchor, placeImageData, rect, PT_MM, originalPairing, goalScores, RULE_GROUPS,
 } from '../src/utils/layoutScore.js';
 
 let failed = 0;
@@ -123,14 +123,17 @@ test('spearman und parseAnchor', () => {
 });
 
 test('scoringConfig: Mischen, Regeln per true/false, Prüfung', () => {
-    const cfg = deepMerge(CONFIG, { scoring: { weights: { S1: 5 }, rules: { H8: false, H2: { tolerance: 1 } } } });
+    const cfg = deepMerge(CONFIG, { scoring: { weights: { S1: 0.8 }, rules: { H8: false, H2: { tolerance: 1 } } } });
     const sc = scoringConfig(cfg);
-    assert.equal(sc.weights.S1, 5);
-    assert.equal(sc.weights.S2, 1);
+    assert.equal(sc.weights.S1, 0.8);
+    assert.equal(sc.weights.S2, 0.5);
     assert.equal(sc.rules.H8.enabled, false);
     assert.equal(sc.rules.H2.tolerance, 1);
     assert.equal(sc.rules.H2.enabled, true);
-    assert.throws(() => scoringConfig({ scoring: { weights: { S11: 1 } } }), /unknown criterion/);
+    assert.throws(() => scoringConfig({ scoring: { weights: { S12: 1 } } }), /unknown criterion/);
+    assert.throws(() => scoringConfig({ scoring: { weights: { S1: 2 } } }), /between 0 and 1/);
+    const zero = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`S${i + 1}`, 0]));
+    assert.throws(() => scoringConfig({ scoring: { weights: zero } }), /at least one/);
     assert.throws(() => scoringConfig({ scoring: { alignment: { wishes: [{ a: 'price.lastBaseline', b: 'image.motifLeft' }] } } }), /mix x and y/);
 });
 
@@ -148,6 +151,16 @@ test('H2 Zeilenbox (inkl. Oberlänge) außerhalb des Satzspiegels', () => {
     assert.deepEqual(rules(scoreLayout(s)), ['H2']);
     s.elements[0] = text(1, 'headline', 4.9, 5, [60]);
     assert.ok(rules(scoreLayout(s)).includes('H2'));
+});
+
+test('H2 unten zählt die Grundlinie: Unterlänge im Rand gültig, Grundlinie darunter nicht', () => {
+    // Preis 24 pt: Grundlinie = top + 9,06 mm, Unterlänge 2,48 mm
+    const at = base => { const s = baseScene(); s.elements[2] = text(3, 'price', 42, base - 0.3775 * 24, [26]); return scoreLayout(s, { detail: true }); };
+    const onEdge = at(55);
+    assert.ok(!rules(onEdge).includes('H2'), JSON.stringify(onEdge.violations));
+    assert.equal(onEdge.detail.margins.H2.state, 'bind');
+    assert.equal(onEdge.detail.margins.H2.value, 0);
+    assert.deepEqual(rules(at(55.5)), ['H2']);
 });
 
 test('H3 Preis einzeilig', () => {
@@ -171,6 +184,16 @@ test('H4 Stiländerungen: Headline ±15 %, andere unverändert, Schrift/Farbe fi
     const n = baseScene();
     n.elements[1].original = null;
     assert.ok(scoreLayout(n).skipped.some(x => x.rule === 'H4'));
+});
+
+test('H4 Preisgröße als Bereich [0, 0.3]: nur größer, Zeilenabstand darf proportional mitwachsen', () => {
+    const cfg = deepMerge(CONFIG, { roles: { price: { allow: { pointSize: [0, 0.3] } } } });
+    const ref = STYLES.price.size, L0 = STYLES.price.leading ?? ref * 1.2;
+    const at = (size, leading) => { const s = baseScene({ config: cfg }); s.elements[2] = text(3, 'price', 42, 41.5, [26], { size, style: { leading } }); s.elements[2].original = { ...STYLES.price, leading: L0 }; return rules(scoreLayout(s)); };
+    assert.ok(!at(ref * 1.25, L0 * 1.25).includes('H4'), 'größer mit proportionalem Zeilenabstand');
+    assert.ok(at(ref * 1.4, L0 * 1.4).includes('H4'), 'über +30 %');
+    assert.ok(at(ref * 0.9, L0 * 0.9).includes('H4'), 'kleiner nicht erlaubt');
+    assert.ok(at(ref, L0 * 1.2).includes('H4'), 'nur Zeilenabstand geändert');
 });
 
 test('H4: Original über Quell-Objekt, nicht über Rolle (unknown nie per Rolle)', () => {
@@ -475,6 +498,20 @@ test('S8 Typografie: kurze letzte Zeile und Trennungen kosten', () => {
     assert.ok(S(good, 'S8') > S(bad, 'S8'), `${S(good, 'S8')} vs ${S(bad, 'S8')}`);
 });
 
+test('S8 Typografie: einzeilige kurze Beschreibung kostet nichts (Zeichen pro Zeile nur bei Umbruch)', () => {
+    const one = baseScene();
+    one.elements[1] = text(2, 'description', 42, 17, [12], { texts: ['je 1 kg'] });
+    assert.ok(!/chars\/line/.test(scoreLayout(one).breakdown.S8.note || ''), scoreLayout(one).breakdown.S8.note);
+});
+
+test('Gestaltungsziele und Prüfgruppen', () => {
+    const g = goalScores({ S1: { v: 1 }, S11: { v: 0.4 }, S2: { v: 0.5 }, S6: { v: null }, S5: { v: 0.6 }, S10: { v: 0 } });
+    assert.deepEqual(g, { order: 0.8, space: 0.5, proximity: null, balance: 0.4 });
+    const all = RULE_GROUPS.flatMap(x => x.rules).sort();
+    assert.equal(all.length, 15);
+    assert.equal(new Set(all).size, 15);
+});
+
 test('S9 Lesefluss: Preis vor Beschreibung ist eine Inversion', () => {
     const inv = baseScene();
     inv.elements[1] = text(2, 'description', 42, 30, [28, 27, 28]);
@@ -534,12 +571,14 @@ test('H13 Logo: unbeschnitten, im Satzspiegel, Abstand zum Motiv; abschaltbar', 
     const motif = [17, 6, 50, 38];
     const main = image(10, [12, -3, 55, 40], motif, { features: features(motif) });
     const logo = (frame, mot, o = {}) => ({ ...image(20, frame, mot, { fullArea: true, ...o }), role: 'logo' });
-    const mk = lg => baseScene({ elements: [text(1, 'headline', 5, 5, [60, 40])], images: [main, lg] });
+    // H15 (Ecke) hier aus, eigener Test unten
+    const cfg = deepMerge(CONFIG, { scoring: { rules: { H15: false } } });
+    const mk = lg => baseScene({ config: cfg, elements: [text(1, 'headline', 5, 5, [60, 40])], images: [main, lg] });
     const ok = scoreLayout(mk(logo([40, 50, 50, 60], [40, 50, 50, 60])));
     assert.ok(!rules(ok).includes('H13'), JSON.stringify(ok.violations));
     const out = scoreLayout(mk(logo([40, 62, 50, 72], [40, 62, 50, 72])));
-    // dazu H6: Logokante 3 mm vor der Seitenkante
-    assert.deepEqual(rules(out).sort(), ['H13', 'H6']);
+    // nur H13: H6 (Blitzer) prüft Logos nicht
+    assert.deepEqual(rules(out), ['H13']);
     assert.match(out.violations.find(v => v.rule === 'H13').detail, /outside type area.*2/);
     // Rahmen schneidet die rechte Hälfte des Logos ab
     const cut = scoreLayout(mk(logo([40, 50, 50, 55], [40, 50, 50, 60], { imageBounds: [40, 50, 50, 60] })));
@@ -548,18 +587,109 @@ test('H13 Logo: unbeschnitten, im Satzspiegel, Abstand zum Motiv; abschaltbar', 
     assert.ok(near.violations.some(v => v.rule === 'H13' && /closer than 1 mm to motif/.test(v.detail)), JSON.stringify(near.violations));
     assert.deepEqual(rules(near), ['H13']);
     const off = mk(logo([40, 38.5, 50, 48.5], [40, 38.5, 50, 48.5]));
-    off.config = deepMerge(CONFIG, { scoring: { rules: { H13: false } } });
+    off.config = deepMerge(cfg, { scoring: { rules: { H13: false } } });
     assert.equal(scoreLayout(off).valid, true);
+});
+
+test('H14 alles im Satzspiegel: Standard aus, eingeschaltet kein Anschnitt; Spielraum', () => {
+    // Grundaufbau: Bild läuft links 3 mm in den Anschnitt
+    const base = baseScene();
+    const r0 = scoreLayout(base, { detail: true });
+    assert.equal(r0.valid, true);
+    assert.equal(r0.detail.margins.H14.state, 'off');
+    // ohne Überstand: Bild 43 × 43 mm ragt 8 mm über den linken Satzspiegelrand
+    const on = baseScene({ config: deepMerge(CONFIG, { scoring: { rules: { H14: true }, imageOverhang: 0 } }) });
+    const r1 = scoreLayout(on, { detail: true });
+    assert.deepEqual(rules(r1), ['H14']);
+    assert.match(r1.violations[0].detail, /image outside type area \(\+0 % overhang\), beyond \[t,l,b,r\] 0, 8, 0, 0 mm/);
+    assert.equal(r1.detail.margins.H14.state, 'violated');
+    assert.equal(r1.detail.margins.H14.value, -8);
+    // Standard 5 % Überstand: 8 − 0,05 × 43 = 5,85 mm zu viel
+    const on5 = baseScene({ config: deepMerge(CONFIG, { scoring: { rules: { H14: true } } }) });
+    const r5 = scoreLayout(on5, { detail: true });
+    assert.match(r5.violations[0].detail, /\(\+5 % overhang\), beyond \[t,l,b,r\] 0, 5.85, 0, 0 mm/);
+    assert.equal(r5.detail.margins.H14.value, -5.85);
+    // Bild bündig am linken Satzspiegelrand: gültig, Regel bestimmend
+    const motif = [17, 6, 50, 38];
+    const inside = baseScene({ config: on.config, images: [image(10, [12, 5, 55, 40], motif, { features: features(motif) })] });
+    const r2 = scoreLayout(inside, { detail: true });
+    assert.ok(!rules(r2).includes('H14'), JSON.stringify(r2.violations));
+    assert.equal(r2.detail.margins.H14.state, 'bind');
+    assert.deepEqual(r2.detail.margins.H14.items[0].sides.sort(), ['bottom', 'left']);
+    // 1,5 mm über den Rand bei 35 mm Breite: 5 % erlauben 1,75 mm, ohne Überstand ungültig; H6 zählt den Überstand nicht als Blitzer
+    const m2 = [17, 4, 50, 38];
+    const over = cfg => baseScene({ config: cfg, images: [image(10, [12, 3.5, 55, 38.5], m2, { features: features(m2) })] });
+    const r3 = scoreLayout(over(on5.config), { detail: true });
+    assert.equal(r3.valid, true, JSON.stringify(r3.violations));
+    assert.equal(r3.detail.margins.H6.items[0].sides.left, 'overhang');
+    assert.deepEqual(rules(scoreLayout(over(on.config))).sort(), ['H14', 'H6']);
+});
+
+test('S1: Bildkante auf Satzspiegel + Überstand zählt als Linie', () => {
+    // 35 mm breit, ragt 1,75 mm = 5 % links über den Satzspiegel; Motiv an der Kante, Kante also sichtbar
+    const m = [17, 3.25, 50, 37];
+    const sc5 = baseScene({ images: [image(10, [12, 3.25, 55, 38.25], m, { features: features(m) })] });
+    const sc0 = { ...sc5, config: deepMerge(CONFIG, { scoring: { imageOverhang: 0 } }) };
+    const r5 = scoreLayout(sc5, { detail: true }), r0 = scoreLayout(sc0, { detail: true });
+    assert.equal(r5.valid, true, JSON.stringify(r5.violations));
+    assert.ok(r5.breakdown.S1.v > r0.breakdown.S1.v, `${r5.breakdown.S1.v} > ${r0.breakdown.S1.v}`);
+    assert.ok(r5.detail.alignment.lines.x.some(([v, n]) => Math.abs(v - 3.25) < 0.01 && /typeArea/.test(n)), JSON.stringify(r5.detail.alignment.lines.x));
+});
+
+test('S11 Randbindung: Seiten belegt, Headline hängt oben', () => {
+    const r = scoreLayout(baseScene(), { detail: true });
+    // Grundaufbau: Headline oben, Motiv links im Anschnitt, Beschreibung bis rechts; unten endet das Motiv bei 50 mm (Freisteller)
+    assert.deepEqual(r.detail.edges.hang.map(h => h.d), [0]);
+    assert.equal(r.detail.edges.sides.bottom, null);
+    assert.equal(r.breakdown.S11.v, 0.875);
+    // Headline 8 mm tiefer, über ihr nichts: hang 1 − 7,5/10
+    const low = baseScene({ elements: [text(1, 'headline', 5, 13, [60, 40]), text(2, 'description', 42, 25, [28, 27, 28]), text(3, 'price', 42, 41.5, [26])] });
+    const r2 = scoreLayout(low, { detail: true });
+    assert.equal(r2.detail.edges.hang[0].d, 8);
+    // oben jetzt auch frei (Motiv beginnt bei 17 mm): Seiten 2/4, hang 0,25
+    assert.equal(r2.detail.edges.sides.top, null);
+    assert.equal(r2.breakdown.S11.v, 0.375);
+    // über der Headline steht ein Motiv in ihrer Spalte: dort hängt sie mit höchstens 5 mm (margin) Abstand
+    const m = [5, 10, 20, 30];
+    const below = top => baseScene({ images: [image(10, [5, 10, 20, 30], m, { features: features(m) })], elements: [text(1, 'headline', 5, top, [60]), text(3, 'price', 42, 41.5, [26])] });
+    const h1 = scoreLayout(below(24), { detail: true }).detail.edges.hang[0];
+    assert.equal(h1.by, 10);
+    assert.equal(h1.d, 0);
+    assert.equal(scoreLayout(below(33), { detail: true }).detail.edges.hang[0].d, 8);
+});
+
+test('H15 Logo in einer Satzspiegelecke; bevorzugt oben', () => {
+    const motif = [30, 6, 50, 30];
+    const main = image(10, [28, 5, 52, 32], motif, { features: features(motif) });
+    const logo = f => ({ ...image(20, f, f, { fullArea: true }), role: 'logo' });
+    const mk = f => baseScene({ elements: [text(1, 'headline', 5, 5, [20, 40])], images: [main, logo(f)] });
+    const tr = scoreLayout(mk([5, 60, 15, 70]), { detail: true });
+    assert.ok(!rules(tr).includes('H15'), JSON.stringify(tr.violations));
+    assert.equal(tr.detail.margins.H15.state, 'ok');
+    assert.deepEqual(tr.detail.margins.H15.items[0].corner, ['top', 'right']);
+    // unten rechts: gültig, aber nicht bevorzugt → bestimmend
+    const br = scoreLayout(mk([45, 60, 55, 70]), { detail: true });
+    assert.ok(!rules(br).includes('H15'), JSON.stringify(br.violations));
+    assert.equal(br.detail.margins.H15.state, 'bind');
+    // 3 mm vom rechten Rand: keine Ecke
+    const mid = scoreLayout(mk([5, 57, 15, 67]), { detail: true });
+    assert.match(mid.violations.find(v => v.rule === 'H15').detail, /not in a type area corner \(3 mm horizontally, 0 mm vertically off\)/);
+    const off = mk([5, 57, 15, 67]);
+    off.config = deepMerge(CONFIG, { scoring: { rules: { H15: false } } });
+    assert.ok(!rules(scoreLayout(off)).includes('H15'));
 });
 
 test('allowMotifCut: false meldet angeschnittenes Motiv als H7, true nicht', () => {
     const motif = [17, -5, 50, 38];
-    const s = baseScene({ images: [image(10, [12, -3, 55, 40], motif, { features: features(motif, { safe: [20, 10, 45, 30] }) })] });
+    const s = baseScene({ images: [image(10, [12, -3, 55, 40], motif, { features: features(motif, { safe: [20, 10, 45, 30] }), fullArea: true })] });
     assert.equal(scoreLayout(s).valid, true, JSON.stringify(scoreLayout(s).violations));
     s.config = deepMerge(CONFIG, { allowMotifCut: false });
     const r = scoreLayout(s);
     assert.deepEqual(rules(r), ['H7']);
-    assert.match(r.violations[0].detail, /motif cut at left/);
+    assert.match(r.violations[0].detail, /motif cut, 88\.4 % visible/);
+    // Motiv berührt nur die Rahmenkante (knapp beschnittenes Foto): nicht angeschnitten
+    const edge = [17, 0, 50, 38];
+    assert.ok(!rules(scoreLayout({ ...baseScene({ images: [image(10, [12, 0, 55, 40], edge, { features: features(edge, { safe: [20, 10, 45, 30] }), fullArea: true })] }), config: s.config })).includes('H7'));
     // Freisteller ohne Anschnitt bleibt gültig
     assert.equal(scoreLayout({ ...baseScene(), config: s.config }).valid, true);
 });

@@ -9,9 +9,9 @@
  * Längen in mm (Seiten-/Linealkoordinaten), Schriftgrade in pt.
  * Bounds [top, left, bottom, right]; Rechtecke intern { top, left, bottom, right }.
  */
-import { boundsToRect, intersectRect, rectDistance, unionRect, rectToArray, placementFromGeometry, placeMask, motifRects } from './imageMask.js';
+import { boundsToRect, intersectRect, rectDistance, unionRect, rectToArray, placementFromGeometry, placeMask, motifRects, rectChunks } from './imageMask.js';
 import { placeFeatures } from './imageFeatures.js';
-import { deepMerge } from './layoutModel.js';
+import { deepMerge, fracRange, GOALS } from './layoutModel.js';
 
 /**
  * @typedef {number[]} Bounds [top, left, bottom, right] in mm
@@ -69,8 +69,36 @@ import { deepMerge } from './layoutModel.js';
  */
 
 export const PT_MM = 25.4 / 72;
-const RULES = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'H10', 'H11', 'H12', 'H13'];
-const CRITERIA = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'];
+// Motiv gilt als ganz sichtbar (allowMotifCut: false); Rest = Rasterungenauigkeit der Maske
+const MOTIF_WHOLE = 0.99;
+const RULES = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'H10', 'H11', 'H12', 'H13', 'H14', 'H15'];
+const CRITERIA = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11'];
+
+/**
+ * Prüfgruppen der harten Regeln für die Anzeige. Wählbar sind nur H14 (design.imageEdge),
+ * H15 (design.logo) und die Strenge von H7 (design.motifCut); die übrigen hält der Solver per Konstruktion ein.
+ */
+export const RULE_GROUPS = [
+    { key: 'typeArea', label: 'Satzspiegel & Bildkante', rules: ['H2', 'H6', 'H14'] },
+    { key: 'overlap', label: 'Nichts überlappt', rules: ['H8', 'H9'] },
+    { key: 'text', label: 'Text sauber', rules: ['H1', 'H3', 'H10', 'H11'] },
+    { key: 'source', label: 'Bild & Vorlage', rules: ['H4', 'H5', 'H7', 'H12'] },
+    { key: 'logo', label: 'Logo', rules: ['H13', 'H15'] },
+];
+
+/** Werte der Gestaltungsziele (GOALS) aus einem breakdown: gewichtetes Mittel der Kriterien mit Wert, sonst null. */
+export function goalScores(breakdown) {
+    const out = {};
+    for (const [k, def] of Object.entries(GOALS)) {
+        let a = 0, s = 0;
+        for (const [c, f] of Object.entries(def.criteria)) {
+            const v = breakdown?.[c]?.v;
+            if (typeof v === 'number') { a += f * v; s += f; }
+        }
+        out[k] = s ? rd(a / s) : null;
+    }
+    return out;
+}
 
 export const SCORING_DEFAULTS = {
     // Quell-Ebene für H4 (Originalstile); null = erste Ebene, die nicht sourceLayers.exclude passt
@@ -84,6 +112,7 @@ export const SCORING_DEFAULTS = {
     maskGrid: 64,
     rules: {
         H1: { enabled: true },
+        // Zeilenboxen im Satzspiegel; unten zählt die letzte Grundlinie, Unterlängen dürfen in den Rand
         H2: { enabled: true, tolerance: 0.05 },
         H3: { enabled: true },
         H4: { enabled: true, tolerance: 0.01 },
@@ -100,8 +129,19 @@ export const SCORING_DEFAULTS = {
         H12: { enabled: true },
         // Logo (roles): unbeschnitten, im Satzspiegel (inTypeArea), Abstand ≥ minGap zum Hauptmotiv
         H13: { enabled: true, minGap: 1, tolerance: 0.1, inTypeArea: true, roles: ['logo'] },
+        // Alles im Satzspiegel: sichtbarer Bildbereich (Rahmen ∩ Bild) jedes Bildes und Logos, kein Anschnitt; Standard aus
+        H14: { enabled: false, tolerance: 0.1 },
+        // Logo (roles) mit der Tintenbox in einer Satzspiegelecke; prefer: Solver nimmt diese Seiten, wenn dort eine gültige Position frei ist
+        H15: { enabled: true, tolerance: 0.1, roles: ['logo'], prefer: ['top'] },
     },
-    weights: { S1: 2, S2: 1, S3: 1, S4: 1, S5: 1, S6: 1, S7: 1, S8: 1, S9: 1, S10: 0.5 },
+    // Bilder dürfen über Satzspiegellinien hinausragen: Anteil der sichtbaren Bildgröße je Achse (H6, H14, Solver)
+    imageOverhang: 0.05,
+    // 0..1, 0 = Kriterium aus; der Score ist ein gewichtetes Mittel, nur die Verhältnisse zählen
+    // S4 folgt fast nur der Bildgröße (S7), S9 garantiert der Solver: beide standardmäßig aus; Gruppen s. GOALS (layoutModel.js)
+    weights: { S1: 1, S2: 0.5, S3: 0.5, S4: 0, S5: 0.5, S6: 0.5, S7: 0.5, S8: 0.5, S9: 0, S10: 0.25, S11: 0.5 },
+    // Spielraum harter Regeln (nur detail.margins): „bind“ = Grenze erreicht oder näher als
+    // mm (Abstände), ratio × erlaubte Änderung (H4), ppi × minPpi (H5), share über minMotifVisible (H12)
+    margins: { mm: 2, ratio: 0.8, ppi: 1.25, share: 0.1 },
     alignment: {
         tolerance: 0.3,
         // Linien knapp daneben (tolerance < d ≤ nearMiss) wirken unruhig
@@ -120,6 +160,10 @@ export const SCORING_DEFAULTS = {
         ],
     },
     spacing: { module: 'gap', maxModules: 4, equalityWeight: 0.4 },
+    // S11: Element liegt an einer Satzspiegelseite, wenn seine Kante näher als tolerance mm an ihr liegt (oder darüber hinaus);
+    // hang: Rollen, die oben am Satzspiegel hängen sollen (null = Lead-Rolle); steht in ihrer Spalte etwas darüber,
+    // dann an diesem mit höchstens aboveGap (Modul oder mm) Abstand; 1 bis tolerance, 0 bei falloff mm mehr; hangWeight = Anteil
+    edges: { tolerance: 0.5, falloff: 10, hang: null, aboveGap: 'margin', hangWeight: 0.5 },
     grouping: { targetRatio: 1.5, minRatio: 0.75 },
     // textCoverage: Tintenanteil einer Zeilenbox (Glyphen statt Box), damit Text und Motivfläche × Tinte vergleichbar sind
     hierarchy: { textCoverage: 0.35, boldFactor: 1.4, sizeRef: 10, sizeExponent: 0.5, accentFactor: 1.5, imageInk: 0.5 },
@@ -171,8 +215,9 @@ function resolveScoring(config) {
 export function validateScoring(s) {
     for (const k of CRITERIA) {
         const w = s.weights[k];
-        if (typeof w !== 'number' || !(w >= 0)) throw new Error(`config.scoring.weights.${k} must be a number >= 0`);
+        if (typeof w !== 'number' || !(w >= 0 && w <= 1)) throw new Error(`config.scoring.weights.${k} must be a number between 0 and 1`);
     }
+    if (!CRITERIA.some(k => s.weights[k] > 0)) throw new Error('config.scoring.weights: at least one criterion needs a weight > 0');
     for (const k of Object.keys(s.weights)) if (!CRITERIA.includes(k)) throw new Error(`config.scoring.weights: unknown criterion '${k}' (allowed ${CRITERIA.join(', ')})`);
     for (const k of Object.keys(s.rules)) if (!RULES.includes(k)) throw new Error(`config.scoring.rules: unknown rule '${k}'`);
     const range = (v, label) => { if (!Array.isArray(v) || v.length !== 2 || !(v[0] <= v[1])) throw new Error(`config.scoring.${label} must be [min, max]`); };
@@ -190,6 +235,7 @@ export function validateScoring(s) {
         const axes = new Set([w.a, ...[].concat(w.b)].map(r => parseAnchor(r).axis));
         if (axes.size > 1) throw new Error(`config.scoring.alignment.wishes[${i}]: anchors mix x and y`);
     });
+    if (typeof s.imageOverhang !== 'number' || !(s.imageOverhang >= 0 && s.imageOverhang <= 0.25)) throw new Error('config.scoring.imageOverhang must be a number between 0 and 0.25');
     if (s.sourceLayer !== null && typeof s.sourceLayer !== 'string') throw new Error('config.scoring.sourceLayer must be a layer name or null');
     return s;
 }
@@ -240,6 +286,12 @@ function glyphRect(l, m) {
     if (ACCENT_CAP.test(t)) up = Math.max(up, m.cap * ACCENT_CAP_FACTOR);
     const down = DESC_GLYPH.test(t) ? m.desc : 0;
     return { top: Math.max(l.top, l.baseline - up), bottom: Math.min(l.bottom, l.baseline + down), left: l.x, right: l.x + l.width };
+}
+
+/** Zeilenabstand im selben Verhältnis wie der Schriftgrad geändert (±0,5 %). */
+function propLeading(st, o) {
+    if (![st.size, st.leading, o.size, o.leading].every(v => typeof v === 'number' && v > 0)) return false;
+    return Math.abs(st.leading / o.leading - st.size / o.size) <= 0.005 * (st.size / o.size);
 }
 
 function prepare(scene, sc) {
@@ -295,12 +347,26 @@ function boxOf(b) {
     return b.frameVisible ? b.visible : b.motifBox;
 }
 
-/** Kleinster Abstand zweier Blöcke und das nächstgelegene Paar elementarer Rechtecke. */
+/**
+ * Kleinster Abstand zweier Blöcke und das nächstgelegene Paar elementarer Rechtecke
+ * (bei Gleichstand das erste in der Reihenfolge A×B). Gruppen, deren Hüllbox nicht
+ * näher liegt als das bisher beste Paar, werden übersprungen (rectChunks).
+ */
 function blockDistance(A, B) {
+    const pa = partsOf(A), pb = partsOf(B);
+    if (!pa.length || !pb.length) return null;
+    const ca = rectChunks(pa), cb = rectChunks(pb);
+    const boxB = unionRect(cb.map(g => g.box));
     let best = null;
-    for (const a of partsOf(A)) for (const b of partsOf(B)) {
-        const d = rectDistance(a, b);
-        if (!best || d < best.d) best = { d, a, b };
+    for (const ga of ca) {
+        if (best && (best.d === 0 || rectDistance(ga.box, boxB) >= best.d)) { if (best.d === 0) break; continue; }
+        for (const a of ga.rects) for (const gb of cb) {
+            if (best && rectDistance(a, gb.box) >= best.d) continue;
+            for (const b of gb.rects) {
+                const d = rectDistance(a, b);
+                if (!best || d < best.d) best = { d, a, b };
+            }
+        }
     }
     return best;
 }
@@ -330,7 +396,7 @@ function adjacentGaps(blocks) {
         const blocked = probe.top < probe.bottom && probe.left < probe.right
             && blocks.some((C, k) => k !== i && k !== j && partsOf(C).some(r => intersectRect(r, probe)));
         if (blocked) continue;
-        out.push({ a: A, b: B, gap: near.d, axis: g.axis });
+        out.push({ a: A, b: B, gap: near.d, axis: g.axis, rect: g.rect });
     }
     return out;
 }
@@ -394,9 +460,9 @@ function checkRules(P, scene, sc) {
     if (on('H2')) {
         const tol = R.H2.tolerance ?? 0.05;
         for (const t of P.texts) {
-            const out = t.vis.filter(l => l.rect.top < ta.top - tol || l.rect.bottom > ta.bottom + tol || l.rect.left < ta.left - tol || l.rect.right > ta.right + tol);
+            const out = t.vis.filter(l => l.rect.top < ta.top - tol || baseOf(l) > ta.bottom + tol || l.rect.left < ta.left - tol || l.rect.right > ta.right + tol);
             if (out.length) {
-                const u = unionRect(out.map(l => l.rect));
+                const u = textBox(out);
                 const over = [ta.top - u.top, ta.left - u.left, u.bottom - ta.bottom, u.right - ta.right].map(x => rd(Math.max(0, x), 2));
                 v('H2', t.id, `${out.length} line(s) outside type area, overhang [t,l,b,r] ${over.join(', ')} mm`);
             }
@@ -419,9 +485,12 @@ function checkRules(P, scene, sc) {
             for (const [k, f] of [['size', allow.pointSize], ['leading', allow.leading]]) {
                 const cur = t.style[k], ref = o[k];
                 if (typeof cur !== 'number' || typeof ref !== 'number') continue;
-                const frac = typeof f === 'number' ? f : 0;
-                if (cur < ref * (1 - frac) - tol || cur > ref * (1 + frac) + tol) {
-                    v('H4', t.id, `${k} ${rd(cur, 2)} pt outside ${frac ? `±${rd(frac * 100, 1)} % of ` : ''}original ${rd(ref, 2)} pt`);
+                // Zeilenabstand, der proportional zum Schriftgrad mitwächst (z. B. automatischer), ist keine eigene Änderung
+                if (k === 'leading' && propLeading(t.style, o)) continue;
+                const [lo, hi] = fracRange(f);
+                if (cur < ref * (1 + lo) - tol || cur > ref * (1 + hi) + tol) {
+                    const span = lo === -hi ? `±${rd(hi * 100, 1)} %` : `${rd(lo * 100, 1)}…+${rd(hi * 100, 1)} %`;
+                    v('H4', t.id, `${k} ${rd(cur, 2)} pt outside ${lo || hi ? `${span} of ` : ''}original ${rd(ref, 2)} pt`);
                 }
             }
             for (const k of ['font', 'fontStyle', 'color']) {
@@ -443,16 +512,20 @@ function checkRules(P, scene, sc) {
         const tol = R.H6.tolerance ?? 0.1, gap = R.H6.motifGap ?? 1;
         const pg = P.page, m = P.fmt.margins, bb = boundsToRect(P.fmt.imageBleedBox);
         const bleed = [pg.top - bb.top, pg.left - bb.left, bb.bottom - pg.bottom, bb.right - pg.right];
+        // Logos (H13.roles) nicht: deren weißer Rand darf im Satzspiegelrand liegen, H13 prüft die Tintenbox
+        const logoRoles = R.H13?.roles ?? ['logo'];
         for (const im of P.images) {
+            if (logoRoles.includes(im.role)) continue;
             const ib = boundsToRect(im.imageBounds || im.frame);
             const vis = intersectRect(im.frameRect, ib);
             if (!vis) continue;
             const seen = seenEdges(im, vis, pg, gap);
-            // Abstand der sichtbaren Kante zur Seitenkante, nach innen positiv
+            // Abstand der sichtbaren Kante zur Seitenkante, nach innen positiv; Überstand über den Satzspiegel erlaubt
             const d = [vis.top - pg.top, vis.left - pg.left, pg.bottom - vis.bottom, pg.right - vis.right];
+            const allow = overhangAllow(vis, sc.imageOverhang);
             const bad = [];
             ['top', 'left', 'bottom', 'right'].forEach((s, k) => {
-                if (seen[s] && d[k] < m[k] - tol && d[k] > -bleed[k] + tol) bad.push(`${s} ${rd(d[k], 2)} mm from page edge`);
+                if (seen[s] && d[k] < m[k] - allow[k] - tol && d[k] > -bleed[k] + tol) bad.push(`${s} ${rd(d[k], 2)} mm from page edge`);
             });
             if (bad.length) v('H6', im.id, `image edge neither ≥ margin nor bleeding ≥ ${rd(Math.min(...bleed), 2)} mm: ${bad.join(', ')}`);
         }
@@ -467,12 +540,12 @@ function checkRules(P, scene, sc) {
             const cut = !vis ? ['all'] : ['top', 'left', 'bottom', 'right'].filter((s, k) => (k < 2 ? need[s] < vis[s] - tol : need[s] > vis[s] + tol));
             if (cut.length) v('H7', im.id, `safe crop cut at ${cut.join(', ')}`);
         }
+        // Angeschnitten = Teil der Motivfläche liegt außerhalb des sichtbaren Bereichs; ein Motiv, das nur
+        // die Bildkante berührt (Foto knapp beschnitten, Cover-Ausschnitt), ist nicht angeschnitten
         if (cfg.allowMotifCut === false) {
             for (const im of P.images) {
-                if (!im.motifBox || !im.visible) continue;
-                const mb = im.motifBox, vis = im.visible;
-                const cut = ['top', 'left', 'bottom', 'right'].filter((s, k) => (k < 2 ? mb[s] - vis[s] : vis[s] - mb[s]) <= tol);
-                if (cut.length) v('H7', im.id, `motif cut at ${cut.join(', ')} (allowMotifCut: false)`);
+                if (im.motifShare == null || im.motifShare >= MOTIF_WHOLE) continue;
+                v('H7', im.id, `motif cut, ${rd(im.motifShare * 100, 1)} % visible (allowMotifCut: false)`);
             }
         }
     }
@@ -481,7 +554,9 @@ function checkRules(P, scene, sc) {
         const gap = R.H8.minGap ?? 0;
         for (const im of P.images) if (!Array.isArray(im.motifRects)) skipped.push({ rule: 'H8', ids: [im.id], reason: 'no motif mask' });
         for (const t of P.texts) for (const im of P.images) {
-            const hits = t.vis.filter(l => im.motif.some(r => rectDistance(l.rect, r) < gap - 1e-6 || (gap === 0 && intersectRect(l.rect, r))));
+            const lim = gap - 1e-6, chunks = rectChunks(im.motif);
+            const near = (l, r) => rectDistance(l.rect, r) < lim || (gap === 0 && intersectRect(l.rect, r));
+            const hits = t.vis.filter(l => chunks.some(g => near(l, g.box) && g.rects.some(r => near(l, r))));
             if (hits.length) {
                 const d = Math.min(...hits.map(l => Math.min(...im.motif.map(r => rectDistance(l.rect, r)))));
                 v('H8', [t.id, im.id], `${hits.length} line(s) closer than ${gap} mm to motif (min ${rd(d, 2)} mm): ${hits.slice(0, 2).map(l => `'${String(l.text).slice(0, 20)}'`).join(', ')}`);
@@ -556,7 +631,61 @@ function checkRules(P, scene, sc) {
             }
         }
     }
+    if (on('H14')) {
+        const tol = R.H14.tolerance ?? 0.1;
+        for (const im of P.images) {
+            const b = imageBox(im, sc), a = overhangArea(ta, b, sc.imageOverhang);
+            const over = [a.top - b.top, a.left - b.left, b.bottom - a.bottom, b.right - a.right];
+            if (over.some(x => x > tol)) v('H14', im.id, `${im.role} outside type area (+${rd(sc.imageOverhang * 100, 0)} % overhang), beyond [t,l,b,r] ${over.map(x => rd(Math.max(0, x), 2)).join(', ')} mm`);
+        }
+    }
+    if (on('H15')) {
+        const { tolerance: tol = 0.1, roles = ['logo'] } = R.H15;
+        for (const im of P.images) {
+            const box = roles.includes(im.role) ? im.motifBox || im.visible : null;
+            if (!box) continue;
+            const c = cornerOf(box, ta);
+            if (c.d > tol) v('H15', im.id, `${im.role} not in a type area corner (${rd(c.dx, 2)} mm horizontally, ${rd(c.dy, 2)} mm vertically off)`);
+        }
+    }
     return { violations, skipped };
+}
+
+/** Grundlinie einer Zeile (ohne Angabe die Zeilenbox-Unterkante). */
+const baseOf = l => l.baseline ?? l.rect.bottom;
+
+/** Zeilenboxen vereinigt, unten bis zur letzten Grundlinie: was gegen den Satzspiegel geprüft wird (H2). */
+function textBox(lines) {
+    const u = unionRect(lines.map(l => l.rect));
+    return { ...u, bottom: Math.max(...lines.map(baseOf)) };
+}
+
+/** Erlaubter Überstand je Seite [t, l, b, r]: imageOverhang × Bildhöhe bzw. -breite. */
+function overhangAllow(b, p) {
+    const ax = p * (b.right - b.left), ay = p * (b.bottom - b.top);
+    return [ay, ax, ay, ax];
+}
+
+/** Satzspiegel um den erlaubten Überstand des Bildbereichs b erweitert (H14). */
+export function overhangArea(ta, b, p) {
+    const [ay, ax] = overhangAllow(b, p);
+    return { top: ta.top - ay, left: ta.left - ax, bottom: ta.bottom + ay, right: ta.right + ax };
+}
+
+/** Nächste Satzspiegelecke einer Box: Seiten v/h, Abstände dx/dy zu den Kanten, d = größerer (H15). */
+export function cornerOf(box, ta) {
+    const l = Math.abs(box.left - ta.left), r = Math.abs(ta.right - box.right), t = Math.abs(box.top - ta.top), b = Math.abs(ta.bottom - box.bottom);
+    const dx = Math.min(l, r), dy = Math.min(t, b);
+    return { v: t <= b ? 'top' : 'bottom', h: l <= r ? 'left' : 'right', dx, dy, d: Math.max(dx, dy) };
+}
+
+/**
+ * Was im Satzspiegel liegen muss (H14): sichtbarer Bildbereich ohne Seitenbeschnitt (Rahmen ∩ Bild),
+ * bei Logos (H13.roles) wie in H13 die Tintenbox, weißer Rand zählt nicht.
+ */
+function imageBox(im, sc) {
+    const vis = intersectRect(im.frameRect, boundsToRect(im.imageBounds || im.frame)) || im.frameRect;
+    return (sc.rules.H13?.roles ?? ['logo']).includes(im.role) ? im.motifBox || im.visible || vis : vis;
 }
 
 // ------------------------------------------------------------------ Score-Kriterien
@@ -711,7 +840,15 @@ function scoreAlignment(P, sc, detail) {
     const els = alignmentEdges(P, tol);
     if (!els.length) return { v: null, note: 'no text or visible image edges' };
     const taLines = { x: [ta.left, ta.right], y: [ta.top, ta.bottom] };
+    // Bilder: auch Satzspiegel + Überstand (imageOverhang × Bildgröße) ist eine Linie
+    const linesOf = (axis, owner) => {
+        const im = owner.kind === 'image' && sc.imageOverhang > 0 ? P.images.find(i => i.id === owner.id) : null;
+        if (!im) return taLines[axis];
+        const a = overhangArea(ta, imageBox(im, sc), sc.imageOverhang);
+        return axis === 'x' ? [ta.left, ta.right, a.left, a.right] : [ta.top, ta.bottom, a.top, a.bottom];
+    };
     const status = (axis, e, owner) => {
+        const tl = linesOf(axis, owner);
         let d = Infinity, dOuter = Infinity, by = null;
         for (const v of e.vals) {
             for (const o of els) {
@@ -723,9 +860,9 @@ function scoreAlignment(P, sc, detail) {
                     if (!t.inner) dOuter = Math.min(dOuter, x);
                 }
             }
-            for (const tv of taLines[axis]) { const x = Math.abs(tv - v); if (x < d) { d = x; by = 'typeArea'; } dOuter = Math.min(dOuter, x); }
+            for (const tv of tl) { const x = Math.abs(tv - v); if (x < d) { d = x; by = 'typeArea'; } dOuter = Math.min(dOuter, x); }
         }
-        for (const v of e.frame) for (const tv of taLines[axis]) { const x = Math.abs(tv - v); if (x < d) { d = x; by = 'typeArea'; } dOuter = Math.min(dOuter, x); }
+        for (const v of e.frame) for (const tv of tl) { const x = Math.abs(tv - v); if (x < d) { d = x; by = 'typeArea'; } dOuter = Math.min(dOuter, x); }
         // innere Motivkanten zählen als Treffer, nicht als Beinahe-Treffer
         return { d, by, hit: d <= tol, near: d > tol && dOuter <= nm };
     };
@@ -830,7 +967,7 @@ function scoreSpacing(P, sc, gaps, detail) {
     const eq = Object.values(classes).filter(a => a.length > 1).map(a => 1 - Math.min(1, std(a) / mean(a)));
     const f = mean(fit);
     const v = eq.length ? (1 - sc.spacing.equalityWeight) * f + sc.spacing.equalityWeight * mean(eq) : f;
-    if (detail) detail.gaps = gaps.map(g => [`${g.a.id}-${g.b.id}`, g.axis, rd(g.gap, 2)]);
+    if (detail) detail.gaps = gaps.map(g => [`${g.a.id}-${g.b.id}`, g.axis, rd(g.gap, 2), rectArr(g.rect)]);
     return { v, note: `module ${rd(mod, 2)} mm, ${rel.length} gaps ${rel.map(g => rd(g.gap, 1)).join('/')}` };
 }
 
@@ -840,20 +977,23 @@ function scoreSpacing(P, sc, gaps, detail) {
  * ≤ minRatio = 0, Mittel über die Texte. Nächster statt lesefolge-benachbarter
  * Text, weil die Reihenfolge schon S9 bewertet.
  */
-function scoreGrouping(P, sc, cfg) {
+function scoreGrouping(P, sc, cfg, detail) {
     const ro = P.texts.filter(t => t.vis.length && Number.isFinite(cfg.roles?.[t.role]?.readingOrder));
     const main = mainImage(P);
     if (ro.length < 2) return { v: null, note: 'fewer than 2 texts with readingOrder' };
     if (!main) return { v: null, note: 'no image motif' };
     const { targetRatio: hi, minRatio: lo } = sc.grouping;
-    const parts = [], notes = [];
+    const parts = [], notes = [], geo = [];
     for (const t of ro) {
-        const dt = Math.min(...ro.filter(o => o !== t).map(o => blockDistance(t, o).d));
-        const dm = blockDistance(t, main).d;
+        const nt = ro.filter(o => o !== t).map(o => blockDistance(t, o)).sort((a, b) => a.d - b.d)[0];
+        const nm = blockDistance(t, main);
+        const dt = nt.d, dm = nm.d;
+        geo.push({ id: t.id, role: t.role, motif: [rd(dm, 2), ...nearestSegment(nm.a, nm.b)], text: [rd(dt, 2), ...nearestSegment(nt.a, nt.b)] });
         const r = dm <= 0.01 ? 0 : dt > 0.01 ? dm / dt : Infinity;
         parts.push(r >= hi ? 1 : r <= lo ? 0 : (r - lo) / (hi - lo));
         notes.push(`${t.role} ${rd(dm, 1)}/${rd(dt, 1)}`);
     }
+    if (detail) detail.grouping = geo;
     return { v: mean(parts), note: `motif/text distance mm: ${notes.join(', ')}` };
 }
 
@@ -1040,8 +1180,9 @@ function scoreTypography(P, sc, cfg) {
             parts.push(clamp01(1 - pen));
             if (nh) notes.push(`${nh} hyphen(s)`);
         }
-        if (ty.bodyRoles.includes(t.role)) {
-            const ls = t.vis.length > 1 ? t.vis.slice(0, -1) : t.vis;
+        // Zeichen pro Zeile nur bei Umbruch: eine einzelne kurze Zeile („je 1 kg“) ist kein zu schmaler Satz
+        if (ty.bodyRoles.includes(t.role) && t.vis.length > 1) {
+            const ls = t.vis.slice(0, -1);
             const cpl = mean(ls.map(l => String(l.text).trim().length));
             const [lo, hi] = ty.charsPerLine;
             parts.push(cpl < lo ? clamp01(1 - (lo - cpl) / ty.charsSoft) : cpl > hi ? clamp01(1 - (cpl - hi) / ty.charsSoft) : 1);
@@ -1056,9 +1197,14 @@ function scoreTypography(P, sc, cfg) {
  * S9 Lesefluss: Z-Muster (Zeilen nach Überlappung, dann links→rechts) gegen
  * readingOrder. Paare, die laut readingOrderFlexible tauschen dürfen, zählen nicht.
  */
-function scoreReadingFlow(P, sc, cfg) {
+function scoreReadingFlow(P, sc, cfg, detail) {
     const ro = P.texts.filter(t => t.vis.length && Number.isFinite(cfg.roles?.[t.role]?.readingOrder));
     if (ro.length < 2) return { v: null, note: 'fewer than 2 texts with readingOrder' };
+    if (detail) {
+        // tatsächliche Lesefolge im Z-Muster
+        const z = [...ro].sort((a, b) => (zBefore(a.block, b.block, sc.readingFlow.rowOverlap) ? -1 : 1));
+        detail.reading = z.map(t => ({ id: t.id, role: t.role, order: cfg.roles[t.role].readingOrder, at: center(t.block).map(v => rd(v, 2)) }));
+    }
     const before = (a, b) => zBefore(a.block, b.block, sc.readingFlow.rowOverlap);
     let pairs = 0, inv = 0;
     const bad = [];
@@ -1075,7 +1221,7 @@ function scoreReadingFlow(P, sc, cfg) {
 }
 
 /** S10 Blickrichtung: Motivrichtung zeigt zum Text-Schwerpunkt (1) oder davon weg (0). */
-function scoreGaze(P, sc) {
+function scoreGaze(P, sc, detail) {
     const im = mainImage(P);
     if (!im) return { v: null, note: 'no image motif' };
     const d = im.features?.direction;
@@ -1091,7 +1237,46 @@ function scoreGaze(P, sc) {
     const rad = d.angle * Math.PI / 180;
     const cos = (Math.cos(rad) * tx - Math.sin(rad) * ty) / len;
     const k = clamp01(d.confidence / sc.gaze.fullConfidence);
+    if (detail) detail.gaze = { from: origin.map(v => rd(v, 2)), angle: d.angle, dir: d.dir, confidence: d.confidence, text: [rd(sx / a, 2), rd(sy / a, 2)], cos: rd(cos, 2) };
     return { v: 0.5 + 0.5 * cos * k, note: `motif looks ${d.dir} (${d.confidence}), cos to text ${rd(cos, 2)}` };
+}
+
+/**
+ * S11 Randbindung: Elemente hängen an den Satzspiegelrändern, statt zu schweben.
+ * sides = Anteil der vier Satzspiegelseiten, an denen ein Element anliegt oder darüber hinausragt
+ * (Text: Zeilenboxen, unten die letzte Grundlinie; Bild: sichtbares Motiv bzw. sichtbarer Rahmen; Logo: Tintenbox).
+ * hang = je Rolle aus edges.hang (Standard Lead-Rolle): Abstand der obersten Zeilenbox zur Satzspiegeloberkante bzw.,
+ * wenn in ihrer Spalte etwas darüber steht, zu dessen Unterkante abzüglich aboveGap; 1 bis tolerance, 0 bei falloff.
+ */
+function scoreEdges(P, sc, cfg, detail) {
+    const E = sc.edges, ta = P.typeArea, tol = E.tolerance;
+    const boxes = [];
+    for (const t of P.texts) if (t.vis.length) boxes.push({ id: t.id, role: t.role, kind: 'text', b: textBox(t.vis) });
+    for (const im of P.images) {
+        const b = sc.rules.H13?.roles?.includes(im.role) || !im.frameVisible ? im.motifBox || im.visible : im.visible;
+        if (b) boxes.push({ id: im.id, role: im.role, kind: 'image', b });
+    }
+    if (!boxes.length) return { v: null, note: 'no elements' };
+    const touch = {
+        top: boxes.find(x => x.b.top <= ta.top + tol), left: boxes.find(x => x.b.left <= ta.left + tol),
+        bottom: boxes.find(x => x.b.bottom >= ta.bottom - tol), right: boxes.find(x => x.b.right >= ta.right - tol),
+    };
+    const sides = Object.values(touch).filter(Boolean).length / 4;
+    const roles = E.hang ?? [leadRole(cfg.roles)].filter(Boolean);
+    const hang = [];
+    const gapMax = moduleMm(P, E.aboveGap);
+    for (const x of boxes.filter(x => x.kind === 'text' && roles.includes(x.role))) {
+        // nächstes Element darüber in derselben Spalte: dort hängt der Text mit höchstens aboveGap Abstand, sonst am Satzspiegel
+        const above = boxes.filter(o => o !== x && o.b.bottom <= x.b.top + 0.5 && Math.min(o.b.right, x.b.right) - Math.max(o.b.left, x.b.left) > 0.5);
+        const ref = above.length ? Math.max(...above.map(o => o.b.bottom)) : ta.top;
+        const d = Math.max(0, x.b.top - ref - (above.length ? gapMax : 0));
+        hang.push({ id: x.id, role: x.role, d: rd(d, 2), s: d <= tol ? 1 : clamp01(1 - (d - tol) / E.falloff), at: rd((x.b.left + x.b.right) / 2, 2), top: rd(x.b.top, 2), from: rd(ref, 2), by: above.length ? above.find(o => o.b.bottom === ref).id : 'typeArea' });
+    }
+    const hv = hang.length ? mean(hang.map(h => h.s)) : null;
+    const v = hv === null ? sides : (1 - E.hangWeight) * sides + E.hangWeight * hv;
+    if (detail) detail.edges = { sides: Object.fromEntries(Object.entries(touch).map(([k, x]) => [k, x ? x.id : null])), hang };
+    const free = Object.keys(touch).filter(k => !touch[k]);
+    return { v, note: `${Object.keys(touch).length - free.length}/4 sides${free.length ? ` (free: ${free.join(', ')})` : ''}${hang.map(h => `, ${h.role} ${h.d} mm ${h.by === 'typeArea' ? 'below top' : 'too far below element'}`).join('')}` };
 }
 
 /** Skriptlabel-Schlüssel, unter dem Duplikate (artwork_apply) die id ihres Quell-Objekts tragen. */
@@ -1116,6 +1301,302 @@ export function originalPairing(items, source) {
     const norm = it => String(it.props.content ?? '').replace(/\s+/g, ' ').trim();
     const byContent = unique(norm), byRole = unique(it => it.role);
     return it => byId.get(it.src) || byId.get(it.id) || (norm(it) && byContent.get(norm(it))) || (it.role !== 'unknown' && byRole.get(it.role)) || null;
+}
+
+// ------------------------------------------------------------------ Spielraum der harten Regeln (detail)
+
+const rectArr = r => (r ? [r.top, r.left, r.bottom, r.right].map(v => rd(v, 2)) : null);
+
+/** Kürzeste Verbindung zweier Rechtecke als [[xa, ya], [xb, yb]] (bei Überlappung einer Achse deren Mitte). */
+function nearestSegment(a, b) {
+    const ax = (lo1, hi1, lo2, hi2) => (hi1 <= lo2 ? [hi1, lo2] : hi2 <= lo1 ? [lo1, hi2] : [(Math.max(lo1, lo2) + Math.min(hi1, hi2)) / 2, (Math.max(lo1, lo2) + Math.min(hi1, hi2)) / 2]);
+    const [x1, x2] = ax(a.left, a.right, b.left, b.right), [y1, y2] = ax(a.top, a.bottom, b.top, b.bottom);
+    return [[rd(x1, 2), rd(y1, 2)], [rd(x2, 2), rd(y2, 2)]];
+}
+
+/** Kanten des Satzspiegels, die ein Rechteck näher als lim berührt, als Strecken entlang der Satzspiegelkante. */
+function touchedEdges(r, ta, lim) {
+    const s = [];
+    if (r.top - ta.top <= lim) s.push({ t: 'seg', side: 'top', a: [rd(r.left, 2), rd(ta.top, 2)], b: [rd(r.right, 2), rd(ta.top, 2)], d: rd(r.top - ta.top, 2) });
+    if (r.left - ta.left <= lim) s.push({ t: 'seg', side: 'left', a: [rd(ta.left, 2), rd(r.top, 2)], b: [rd(ta.left, 2), rd(r.bottom, 2)], d: rd(r.left - ta.left, 2) });
+    if (ta.bottom - r.bottom <= lim) s.push({ t: 'seg', side: 'bottom', a: [rd(r.left, 2), rd(ta.bottom, 2)], b: [rd(r.right, 2), rd(ta.bottom, 2)], d: rd(ta.bottom - r.bottom, 2) });
+    if (ta.right - r.right <= lim) s.push({ t: 'seg', side: 'right', a: [rd(ta.right, 2), rd(r.top, 2)], b: [rd(ta.right, 2), rd(r.bottom, 2)], d: rd(ta.right - r.right, 2) });
+    return s;
+}
+
+const STATE_RANK = { off: -1, na: 0, ok: 1, bind: 2, violated: 3 };
+const worst = states => states.reduce((a, b) => (STATE_RANK[b] > STATE_RANK[a] ? b : a), 'na');
+
+/**
+ * Spielraum je harter Regel: Messwert gegen Grenzwert und Zustand
+ * violated | bind (Grenze erreicht oder näher als scoring.margins, die Regel hat
+ * das Layout begrenzt) | ok (mit Reserve) | na (trifft nicht zu) | off (abgeschaltet).
+ * items: je Element; geo: Formen in Seiten-mm ({t:'rect', b} | {t:'seg', a, b}), wo die Regel greift.
+ */
+function ruleMargins(P, scene, sc, violations) {
+    const cfg = scene.config || {};
+    const R = sc.rules, M = sc.margins, ta = P.typeArea;
+    const bad = new Set(violations.map(v => v.rule));
+    const main = mainImage(P);
+    const out = {};
+    const set = (rule, o) => {
+        if (R[rule]?.enabled === false) { out[rule] = { state: 'off' }; return; }
+        const r = { ...o, state: bad.has(rule) ? 'violated' : o.state };
+        for (const k of ['value', 'limit']) if (typeof r[k] === 'number') r[k] = rd(r[k], 2);
+        out[rule] = r;
+    };
+    const texts = P.texts.filter(t => t.vis.length);
+
+    // H1 Übersatz
+    set('H1', texts.length || P.texts.length
+        ? { state: 'ok', unit: 'chars', value: Math.max(0, ...P.texts.map(t => t.overset || 0)), limit: 0, geo: P.texts.filter(t => t.overset > 0).map(t => ({ t: 'rect', b: t.frame })) }
+        : { state: 'na' });
+
+    // H2 Zeilenboxen im Satzspiegel (unten letzte Grundlinie): kleinster Abstand zur Satzspiegelkante, berührte Kanten
+    {
+        const items = texts.map(t => {
+            const u = textBox(t.vis);
+            const d = Math.min(u.top - ta.top, u.left - ta.left, ta.bottom - u.bottom, ta.right - u.right);
+            return { id: t.id, role: t.role, value: rd(d, 2), edges: touchedEdges(u, ta, M.mm) };
+        });
+        const geo = items.flatMap(i => i.edges);
+        set('H2', items.length ? { state: geo.length ? 'bind' : 'ok', unit: 'mm', value: Math.min(...items.map(i => i.value)), limit: 0, items: items.map(({ edges, ...i }) => ({ ...i, sides: edges.map(e => e.side) })), geo } : { state: 'na' });
+    }
+
+    // H3 keepTogether einzeilig
+    {
+        const kt = texts.filter(t => cfg.roles?.[t.role]?.allow?.keepTogether);
+        set('H3', kt.length ? { state: 'ok', unit: 'lines', value: Math.max(...kt.map(t => t.vis.length)), limit: 1, ids: kt.map(t => t.id), geo: kt.map(t => ({ t: 'rect', b: rectArr(t.block) })) } : { state: 'na' });
+    }
+
+    // H4 Stiländerung relativ zur Erlaubnis (nur Rollen mit erlaubter Größen-/Zeilenabstandsänderung)
+    {
+        const items = [];
+        for (const t of texts) {
+            const o = t.original, allow = cfg.roles?.[t.role]?.allow || {};
+            if (!o) continue;
+            const ch = {};
+            let use = 0;
+            let lim = 0;
+            for (const [k, f] of [['size', allow.pointSize], ['leading', allow.leading]]) {
+                const [lo, hi] = fracRange(f);
+                if ((!lo && !hi) || typeof t.style[k] !== 'number' || typeof o[k] !== 'number' || !o[k]) continue;
+                if (k === 'leading' && !(lo || hi) && propLeading(t.style, o)) continue;
+                const d = t.style[k] / o[k] - 1, f1 = d < 0 ? -lo : hi;
+                ch[k] = rd(d * 100, 1);
+                use = Math.max(use, f1 > 0 ? Math.abs(d) / f1 : (Math.abs(d) > 1e-6 ? 2 : 0));
+                lim = Math.max(lim, hi * 100, -lo * 100);
+            }
+            if (!Object.keys(ch).length) continue;
+            items.push({ id: t.id, role: t.role, change: ch, value: ch.size ?? ch.leading, limit: lim, use: rd(use, 2), state: use >= M.ratio ? 'bind' : 'ok', geo: { t: 'rect', b: rectArr(t.block) } });
+        }
+        set('H4', items.length ? { state: worst(items.map(i => i.state)), unit: '%', value: items[0].value, limit: items[0].limit, items: items.map(({ geo, ...i }) => i), geo: items.map(i => i.geo) } : { state: 'na' });
+    }
+
+    // H5 effektive Auflösung
+    {
+        const items = P.images.filter(im => Array.isArray(im.effPpi)).map(im => {
+            const min = cfg.roles?.[im.role]?.allow?.minPpi ?? cfg.minPpi ?? 200, eff = Math.min(...im.effPpi);
+            return { id: im.id, role: im.role, value: Math.round(eff), limit: min, state: eff < min * M.ppi ? 'bind' : 'ok', geo: { t: 'rect', b: rectArr(im.frameRect) } };
+        });
+        const lead = [...items].sort((a, b) => a.value / a.limit - b.value / b.limit)[0];
+        set('H5', items.length ? { state: worst(items.map(i => i.state)), unit: 'ppi', value: lead.value, limit: lead.limit, items: items.map(({ geo, ...i }) => i), geo: items.filter(i => i.state !== 'ok').map(i => i.geo) } : { state: 'na' });
+    }
+
+    // H6 sichtbare Bildkanten: im Anschnitt (bleed) oder am Satzspiegel (margin)
+    {
+        const pg = P.page, m = P.fmt.margins, bb = boundsToRect(P.fmt.imageBleedBox), gap = R.H6.motifGap ?? 1, tol = R.H6.tolerance ?? 0.1;
+        const bleed = [pg.top - bb.top, pg.left - bb.left, bb.bottom - pg.bottom, bb.right - pg.right];
+        const items = [], geo = [];
+        for (const im of P.images) {
+            if ((R.H13?.roles ?? ['logo']).includes(im.role)) continue;
+            const ib = boundsToRect(im.imageBounds || im.frame), vis = intersectRect(im.frameRect, ib);
+            if (!vis) continue;
+            const seen = seenEdges(im, vis, pg, gap);
+            const d = [vis.top - pg.top, vis.left - pg.left, pg.bottom - vis.bottom, pg.right - vis.right];
+            const allow = overhangAllow(vis, sc.imageOverhang);
+            const sides = {};
+            ['top', 'left', 'bottom', 'right'].forEach((s, k) => {
+                if (!seen[s]) return;
+                // short = Blitzer (weder Satzspiegel, erlaubter Überstand noch Anschnitt)
+                sides[s] = d[k] <= -bleed[k] + tol ? 'bleed' : d[k] < m[k] - allow[k] - tol ? 'short' : d[k] < m[k] - tol ? 'overhang' : d[k] - m[k] <= M.mm ? 'margin' : 'inside';
+                if (sides[s] === 'inside') return;
+                const cv = intersectRect(vis, bb) || vis;
+                const c = { top: [[cv.left, cv.top], [cv.right, cv.top]], left: [[cv.left, cv.top], [cv.left, cv.bottom]], bottom: [[cv.left, cv.bottom], [cv.right, cv.bottom]], right: [[cv.right, cv.top], [cv.right, cv.bottom]] }[s];
+                geo.push({ t: 'seg', side: s, kind: sides[s], a: c[0].map(v => rd(v, 2)), b: c[1].map(v => rd(v, 2)) });
+            });
+            const sv = Object.values(sides);
+            if (sv.length) items.push({ id: im.id, role: im.role, sides, state: sv.includes('short') ? 'violated' : sv.some(x => x !== 'inside') ? 'bind' : 'ok' });
+        }
+        set('H6', items.length ? { state: worst(items.map(i => i.state)), unit: null, items, geo, bleed: rd(Math.min(...bleed), 2) } : { state: 'na' });
+    }
+
+    // H7 safeCrop: kleinster Abstand des Bildkerns zur sichtbaren Bildkante, nur wenn das Motiv angeschnitten ist
+    {
+        const items = [];
+        for (const im of P.images) {
+            const s0 = im.features?.safeCrop?.min?.page, vis = im.visible;
+            if (!s0 || !vis || im.role !== 'image') continue;
+            const need = boundsToRect(s0);
+            const d = Math.min(need.top - vis.top, need.left - vis.left, vis.bottom - need.bottom, vis.right - need.right);
+            const cut = im.motifShare != null && im.motifShare < 0.999;
+            items.push({ id: im.id, role: im.role, value: rd(d, 2), cut, state: !cut ? 'na' : d <= M.mm ? 'bind' : 'ok', geo: [{ t: 'rect', b: rectArr(need), kind: 'safeCrop' }, { t: 'rect', b: rectArr(vis), kind: 'visible' }] });
+        }
+        set('H7', items.length ? { state: worst(items.map(i => i.state)), unit: 'mm', value: Math.min(...items.map(i => i.value)), limit: 0, items: items.map(({ geo, ...i }) => i), geo: items.filter(i => i.state !== 'na').flatMap(i => i.geo) } : { state: 'na' });
+    }
+
+    // H8 Zeile ↔ Motiv
+    {
+        const minGap = R.H8.minGap ?? 0;
+        let best = null;
+        if (main) for (const t of texts) for (const l of t.vis) for (const r of main.motif) {
+            const d = rectDistance(l.rect, r);
+            if (!best || d < best.d) best = { d, l, r, t };
+        }
+        set('H8', best ? { state: best.d - minGap <= M.mm ? 'bind' : 'ok', unit: 'mm', value: best.d, limit: minGap, ids: [best.t.id, main.id], geo: [{ t: 'seg', a: nearestSegment(best.l.rect, best.r)[0], b: nearestSegment(best.l.rect, best.r)[1] }, { t: 'rect', b: rectArr(best.l.rect) }] } : { state: 'na' });
+    }
+
+    // H9 Glyphen-Boxen verschiedener Texte
+    {
+        let best = null;
+        for (let i = 0; i < texts.length; i++) for (let j = i + 1; j < texts.length; j++) {
+            for (const a of texts[i].vis) for (const b of texts[j].vis) {
+                const d = rectDistance(a.glyph, b.glyph);
+                if (!best || d < best.d) best = { d, a, b, ids: [texts[i].id, texts[j].id] };
+            }
+        }
+        set('H9', best ? { state: best.d <= M.mm ? 'bind' : 'ok', unit: 'mm', value: best.d, limit: 0, ids: best.ids, geo: [{ t: 'seg', a: nearestSegment(best.a.glyph, best.b.glyph)[0], b: nearestSegment(best.a.glyph, best.b.glyph)[1] }] } : { state: 'na' });
+    }
+
+    // H10 Trennungen
+    {
+        const minF = R.H10.minFragment ?? 3;
+        const hy = [];
+        for (const t of texts) t.lines.forEach((l, k) => {
+            if (!l.hyphenated) return;
+            const before = (String(l.text).match(/\p{L}+$/u) || [''])[0].length;
+            const after = (String(t.lines[k + 1]?.text ?? '').match(/^\p{L}+/u) || [''])[0].length;
+            hy.push({ id: t.id, frag: Math.min(before, after), rect: l.rect });
+        });
+        set('H10', hy.length ? { state: hy.some(h => h.frag <= minF) ? 'bind' : 'ok', unit: 'chars', value: Math.min(...hy.map(h => h.frag)), limit: minF, count: hy.length, geo: hy.map(h => ({ t: 'rect', b: rectArr(h.rect) })) } : { state: 'na', count: 0 });
+    }
+
+    // H11 Headline zuerst
+    {
+        const lead = leadRole(cfg.roles);
+        const L = texts.filter(t => t.role === lead);
+        const others = texts.filter(t => t.role !== lead && Number.isFinite(cfg.roles?.[t.role]?.readingOrder));
+        set('H11', L.length && others.length ? { state: 'ok', unit: null, ids: L.map(t => t.id), geo: L.map(t => ({ t: 'rect', b: rectArr(t.block) })) } : { state: 'na' });
+    }
+
+    // H12 sichtbarer Motivanteil
+    {
+        const min = cfg.minMotifVisible ?? 0;
+        const imgs = P.images.filter(im => im.role === 'image' && im.motifShare != null);
+        if (!(min > 0) || !imgs.length) set('H12', { state: 'na' });
+        else {
+            const im = imgs.sort((a, b) => a.motifShare - b.motifShare)[0];
+            const st = im.motifShare >= 0.999 ? 'na' : im.motifShare < min + M.share ? 'bind' : 'ok';
+            set('H12', { state: st, unit: '%', value: im.motifShare * 100, limit: min * 100, ids: [im.id], geo: st === 'na' ? [] : [{ t: 'rect', b: rectArr(im.visible), kind: 'visible' }] });
+        }
+    }
+
+    // H13 Logo: Abstand zum Satzspiegelrand und zum Hauptmotiv
+    {
+        const { minGap = 1, roles = ['logo'] } = R.H13;
+        const items = [], geo = [];
+        for (const im of P.images) {
+            if (!roles.includes(im.role)) continue;
+            const box = im.motifBox || im.visible;
+            if (!box) continue;
+            const dTa = Math.min(box.top - ta.top, box.left - ta.left, ta.bottom - box.bottom, ta.right - box.right);
+            let dM = null, seg = null;
+            if (main && main !== im) {
+                for (const a of im.motif.length ? im.motif : [box]) for (const b of main.motif) {
+                    const d = rectDistance(a, b);
+                    if (dM === null || d < dM) { dM = d; seg = nearestSegment(a, b); }
+                }
+            }
+            const edges = touchedEdges(box, ta, M.mm);
+            geo.push({ t: 'rect', b: rectArr(box) }, ...edges);
+            if (seg && dM - minGap <= M.mm) geo.push({ t: 'seg', a: seg[0], b: seg[1], kind: 'motif' });
+            items.push({ id: im.id, role: im.role, typeArea: rd(dTa, 2), motif: dM === null ? null : rd(dM, 2), sides: edges.map(e => e.side), state: edges.length || (dM !== null && dM - minGap <= M.mm) ? 'bind' : 'ok' });
+        }
+        set('H13', items.length ? { state: worst(items.map(i => i.state)), unit: 'mm', value: Math.min(...items.map(i => Math.min(i.typeArea, i.motif ?? Infinity))), limit: 0, items, geo } : { state: 'na' });
+    }
+
+    // H14 Bilder und Logos im Satzspiegel plus erlaubtem Überstand: kleinster Abstand zu dieser Grenze (negativ = ragt hinaus)
+    {
+        const items = [], geo = [];
+        for (const im of P.images) {
+            const b = imageBox(im, sc), a = overhangArea(ta, b, sc.imageOverhang);
+            const edges = touchedEdges(b, a, M.mm);
+            geo.push({ t: 'rect', b: rectArr(b) }, ...edges);
+            if (sc.imageOverhang > 0) geo.push({ t: 'rect', b: rectArr(a), kind: 'limit' });
+            items.push({ id: im.id, role: im.role, value: rd(Math.min(b.top - a.top, b.left - a.left, a.bottom - b.bottom, a.right - b.right), 2), sides: edges.map(e => e.side) });
+        }
+        set('H14', items.length ? { state: items.some(i => i.sides.length) ? 'bind' : 'ok', unit: 'mm', value: Math.min(...items.map(i => i.value)), limit: 0, overhang: sc.imageOverhang, items, geo } : { state: 'na' });
+    }
+
+    // H15 Logo in einer Satzspiegelecke: Abstand der Tintenbox zu den beiden Kanten der nächsten Ecke
+    {
+        const { tolerance: tol = 0.1, roles = ['logo'], prefer = [] } = R.H15;
+        const items = [], geo = [];
+        for (const im of P.images) {
+            const box = roles.includes(im.role) ? im.motifBox || im.visible : null;
+            if (!box) continue;
+            const c = cornerOf(box, ta), pref = !prefer.length || prefer.includes(c.v) || prefer.includes(c.h);
+            const x = c.h === 'left' ? ta.left : ta.right, y = c.v === 'top' ? ta.top : ta.bottom;
+            geo.push({ t: 'rect', b: rectArr(box) },
+                { t: 'seg', side: c.v, a: [rd(box.left, 2), rd(y, 2)], b: [rd(box.right, 2), rd(y, 2)], d: rd(c.dy, 2) },
+                { t: 'seg', side: c.h, a: [rd(x, 2), rd(box.top, 2)], b: [rd(x, 2), rd(box.bottom, 2)], d: rd(c.dx, 2) });
+            // bestimmend: nicht in der bevorzugten Ecke, die Regel hat die Position erzwungen
+            items.push({ id: im.id, role: im.role, corner: [c.v, c.h], value: rd(c.d, 2), preferred: pref, state: c.d > tol ? 'violated' : pref ? 'ok' : 'bind' });
+        }
+        set('H15', items.length ? { state: worst(items.map(i => i.state)), unit: 'mm', value: Math.max(...items.map(i => i.value)), limit: tol, prefer, items, geo } : { state: 'na' });
+    }
+    return out;
+}
+
+/**
+ * Motivzellen zu waagerechten Streifen der Höhe step zusammengefasst (Anzeige):
+ * je Streifen die überdeckten x-Intervalle, gleiche Nachbarstreifen verschmolzen.
+ * Die Maske liefert sonst bis zu einigen tausend Zellen je Bild.
+ */
+function coarseMotif(rects, step = 0.5) {
+    const u = unionRect(rects);
+    if (!u) return [];
+    const out = [];
+    let prev = null;
+    for (let y = u.top; y < u.bottom - 1e-6; y += step) {
+        const y1 = Math.min(u.bottom, y + step);
+        const iv = rects.filter(r => r.top < y1 && r.bottom > y).map(r => [r.left, r.right]).sort((a, b) => a[0] - b[0]);
+        const runs = [];
+        for (const [l, r] of iv) {
+            const last = runs[runs.length - 1];
+            if (last && l <= last[1] + 0.05) last[1] = Math.max(last[1], r); else runs.push([l, r]);
+        }
+        const key = runs.map(([l, r]) => `${rd(l, 1)}:${rd(r, 1)}`).join('|');
+        if (prev && prev.key === key) { prev.rows.forEach(x => { x.bottom = y1; }); continue; }
+        prev = { key, rows: runs.map(([l, r]) => ({ top: y, left: l, bottom: y1, right: r })) };
+        out.push(...prev.rows);
+    }
+    return out.map(rectArr);
+}
+
+/** Formen der Szene in Seiten-mm für Überlagerungen: Seite, Satzspiegel, Anschnitt, Texte (Glyphen-Boxen), Bilder (Rahmen, sichtbar, Motiv als Streifen, safeCrop). */
+function sceneGeometry(P) {
+    return {
+        page: rectArr(P.page), typeArea: rectArr(P.typeArea), bleedBox: P.fmt.imageBleedBox,
+        items: [
+            ...P.texts.filter(t => t.vis.length).map(t => ({ id: t.id, role: t.role, kind: 'text', frame: t.frame, block: rectArr(t.block), glyphs: t.vis.map(l => rectArr(l.glyph)) })),
+            ...P.images.map(im => ({
+                id: im.id, role: im.role, kind: 'image', frame: rectArr(im.frameRect), visible: rectArr(im.visible),
+                motifBox: rectArr(im.motifBox), motif: coarseMotif(im.motif), motifShare: im.motifShare == null ? null : rd(im.motifShare, 3),
+                safeCrop: im.features?.safeCrop?.min?.page || null, effPpi: Array.isArray(im.effPpi) ? Math.round(Math.min(...im.effPpi)) : null,
+            })),
+        ],
+    };
 }
 
 // ------------------------------------------------------------------ Gesamt
@@ -1153,15 +1634,21 @@ export function scoreLayout(scene, { detail = false, skipScoreIfInvalid = false 
     const res = {
         S1: scoreAlignment(P, sc, det),
         S2: scoreSpacing(P, sc, gaps, det),
-        S3: scoreGrouping(P, sc, cfg),
+        S3: scoreGrouping(P, sc, cfg, det),
         S4: scoreHierarchy(W, cfg, det),
         S5: scoreBalance(P, W, sc, det),
         S6: scoreWhitespace(P, sc, gaps, blocks, det),
         S7: scoreImageShare(P, sc),
         S8: scoreTypography(P, sc, cfg),
-        S9: scoreReadingFlow(P, sc, cfg),
-        S10: scoreGaze(P, sc),
+        S9: scoreReadingFlow(P, sc, cfg, det),
+        S10: scoreGaze(P, sc, det),
+        S11: scoreEdges(P, sc, cfg, det),
     };
+    if (det) {
+        det.weightPoints = W.map(e => ({ id: e.id, role: e.role, w: rd(e.w, 1), at: e.c.map(v => rd(v, 2)) }));
+        det.margins = ruleMargins(P, scene, sc, violations);
+        det.geometry = sceneGeometry(P);
+    }
     const breakdown = {};
     let ws = 0, acc = 0;
     for (const k of CRITERIA) {

@@ -11,10 +11,10 @@
  * Längen in mm (Seitenkoordinaten), Schriftgrade/Zeilenabstände in pt.
  * Bounds [top, left, bottom, right], Rechtecke intern { top, left, bottom, right }.
  */
-import { boundsToRect, intersectRect, rectDistance, unionRect, rectToArray } from './imageMask.js';
+import { boundsToRect, intersectRect, rectDistance, unionRect, rectToArray, anyCloser } from './imageMask.js';
 import { makeMappers } from './imageFeatures.js';
-import { deepMerge } from './layoutModel.js';
-import { scoreLayout, scoringConfig, colorInk, placeImageData, zBefore, leadRole, sceneWeights, PT_MM } from './layoutScore.js';
+import { deepMerge, fracRange } from './layoutModel.js';
+import { scoreLayout, scoringConfig, colorInk, placeImageData, zBefore, leadRole, sceneWeights, overhangArea, PT_MM } from './layoutScore.js';
 
 export const SOLVER_DEFAULTS = {
     measure: {
@@ -36,6 +36,7 @@ export const SOLVER_DEFAULTS = {
     // Bild randabfallend an der Außenseite (und unten) erzeugen
     bleed: true,
     // Motivgröße relativ zu „passt in Zone“: contain ≤ 1, bleed > 1 (bis minPpi)
+    // Bilder an Satzspiegellinien ragen um scoring.imageOverhang × Bildgröße darüber hinaus (0 = bündig)
     imageScales: { contain: [1, 0.85], bleed: [1.2, 1.4], overlay: [0.7, 0.6, 0.5] },
     // Abstand Text ↔ Bildzone und zwischen Textblöcken: Modulname (format.modules) oder mm
     textImageGap: 'margin',
@@ -44,7 +45,8 @@ export const SOLVER_DEFAULTS = {
     variantsPerText: { headline: 3, default: 2 },
     // motifTop: Versalhöhe der ersten Zeile = Motiv-Oberkante; motifBottom: letzte Grundlinie = Standlinie
     stackAnchors: ['top', 'motifTop', 'motifBottom', 'center', 'bottom'],
-    priceAnchors: ['below', 'belowRight', 'cornerBR', 'cornerBL', 'groundR', 'groundL', 'motifSide', 'besideDesc'],
+    // underImage: unter dem Bild, bündig mit dessen Außenkante (nur Bild links/rechts)
+    priceAnchors: ['below', 'belowRight', 'cornerBR', 'cornerBL', 'groundR', 'groundL', 'motifSide', 'besideDesc', 'underImage'],
     // Höchstzahl bewerteter Kandidaten (Rest geschichtet per seed gezogen)
     budget: 4000,
     polygon: { enabled: true, maxShapes: 24, gap: 1.5, minWidth: 12, slice: 0.5 },
@@ -52,7 +54,7 @@ export const SOLVER_DEFAULTS = {
     // Abstand zu Text und Motiv (Modulname oder mm); für die refine besten Kandidaten und je Topologie die
     // perTopology besten je bis zu maxPlacements Positionen (vorsortiert nach Balance) voll bewerten
     // maskGrid: gröberes Raster als beim Hauptbild – Logo-Zellen gehen paarweise in S2/S6 ein
-    logo: { roles: ['logo'], scales: [1, 0.85, 0.7, 1.15], gap: 'gap', refine: 120, perTopology: 20, maxPlacements: 10, maskGrid: 24 },
+    logo: { roles: ['logo'], scales: [1, 0.85, 0.7, 1.15], gap: 'gap', refine: 60, perTopology: 10, maxPlacements: 10, maskGrid: 24 },
     // Auswahl: bester Kandidat, dann maximal verschiedene Merkmale unter Score ≥ minScore × bester; erreicht dort
     // keiner minDistance (Merkmals-Distanz 0..1), der beste ≥ fallbackScore × bester, der sie erreicht
     diversity: {
@@ -134,12 +136,12 @@ export function measurePlan(config, sc, { layer = null } = {}) {
 
 /** Erlaubte Schriftgrade (pt, auf 0,25 pt gerundet) gegenüber ref innerhalb allow.pointSize. */
 export function plannedSizes(ref, allow, steps) {
-    const f = typeof allow?.pointSize === 'number' ? allow.pointSize : 0;
-    if (!f || !steps) return [ref];
+    const [lo, hi] = fracRange(allow?.pointSize);
+    if ((!lo && !hi) || !steps) return [ref];
     const out = [];
     for (let k = -steps; k <= steps; k++) {
-        let v = Math.round(ref * (1 + f * k / steps) * 4) / 4;
-        v = Math.min(ref * (1 + f), Math.max(ref * (1 - f), v));
+        let v = Math.round(ref * (1 + (k < 0 ? -lo : hi) * k / steps) * 4) / 4;
+        v = Math.min(ref * (1 + hi), Math.max(ref * (1 + lo), v));
         v = Math.round(v * 100) / 100;
         if (!out.includes(v)) out.push(v);
     }
@@ -163,7 +165,7 @@ export function planMeasureJobs(model, plan) {
         if (it.kind !== 'text' || !it.style) continue;
         const allow = plan.roles[it.role]?.allow || {};
         const keep = !!allow.keepTogether;
-        const sizes = keep ? [it.style.size] : plannedSizes(it.style.size, allow, plan.sizeSteps);
+        const sizes = plannedSizes(it.style.size, allow, plan.sizeSteps);
         const vars = keep ? [{ name: 'off', props: { hyphenation: false } }]
             : allow.hyphenation ? (plan.hyph[it.role] || plan.hyph.default) : [{ name: 'asIs', props: {} }];
         for (const pt of sizes) for (const hyph of vars) {
@@ -391,26 +393,52 @@ export function imageSetups(P, sc) {
     const mbw = mr - ml, mbh = mb - mt;
     const maxImgW = img.px ? img.px[0] / img.minPpi * 25.4 : Infinity;
     const allowCut = P.config?.allowMotifCut !== false;
-    const minVis = scoringConfig(P.config).rules.H12?.enabled === false ? 0 : (P.config?.minMotifVisible ?? 0);
+    const scc = scoringConfig(P.config);
+    const minVis = scc.rules.H12?.enabled === false ? 0 : (P.config?.minMotifVisible ?? 0);
+    const ovh = scc.imageOverhang;
     let motifHidden = 0;
 
+    /** Motiv mit Skalierung f und Anker ha/va in Zone Zz eingepasst; Rahmen = Zone (Anschnitt-Seiten bis BB) ∩ Bild. */
+    const fit = (Zz, bleedSides, f, ha, va) => {
+        const Zw = Zz.right - Zz.left, Zh = Zz.bottom - Zz.top;
+        const imgW = Math.min(Zw / mbw, Zh * img.aspect / mbh) * f;
+        const imgH = imgW / img.aspect;
+        const mW = mbw * imgW, mH = mbh * imgH;
+        const mx = ha === 'left' ? Zz.left : ha === 'right' ? Zz.right - mW : Zz.left + (Zw - mW) / 2;
+        const my = va === 'top' ? Zz.top : va === 'bottom' ? Zz.bottom - mH : Zz.top + (Zh - mH) / 2;
+        const ib = { left: mx - ml * imgW, top: my - mt * imgH };
+        ib.right = ib.left + imgW; ib.bottom = ib.top + imgH;
+        const fz = { ...Zz };
+        for (const s of bleedSides) fz[s] = BB[s];
+        // Rahmen höchstens im Ausschnitt der Vorlage (img.crop, Seitenorientierung)
+        const [cx0, cy0, cx1, cy1] = img.crop || [0, 0, 1, 1];
+        let src = intersectRect(ib, { left: ib.left + cx0 * imgW, top: ib.top + cy0 * imgH, right: ib.left + cx1 * imgW, bottom: ib.top + cy1 * imgH });
+        // Rechteck-Bild (imageCutout: false): Rahmen = Motivrechteck
+        if (img.rect && src) src = intersectRect(src, { left: mx, top: my, right: mx + mW, bottom: my + mH });
+        return { imgW, imgH, mx, my, mW, mH, ib, frame: src && intersectRect(fz, src) };
+    };
+
     const push = (topo, split, Z, C, bleedSides, kind, scales, anchors) => {
-        const Zw = Z.right - Z.left, Zh = Z.bottom - Z.top;
-        const fitW = Math.min(Zw / mbw, Zh * img.aspect / mbh);
+        // Zonenseiten auf Satzspiegellinien (ohne Anschnitt-Seiten): dort ragt das Bild um ovh × eigene Größe hinaus
+        const ovSides = ovh > 0 ? ['top', 'left', 'bottom', 'right'].filter(s => !bleedSides.includes(s) && Math.abs(Z[s] - TA[s]) < 0.01) : [];
         for (const f of scales) {
-            const imgW = fitW * f;
-            if (imgW > maxImgW + 1e-6) continue;
-            const imgH = imgW / img.aspect;
-            const mW = mbw * imgW, mH = mbh * imgH;
             for (const [ha, va] of anchors) {
-                const mx = ha === 'left' ? Z.left : ha === 'right' ? Z.right - mW : Z.left + (Zw - mW) / 2;
-                const my = va === 'top' ? Z.top : va === 'bottom' ? Z.bottom - mH : Z.top + (Zh - mH) / 2;
-                const ib = { left: mx - ml * imgW, top: my - mt * imgH };
-                ib.right = ib.left + imgW; ib.bottom = ib.top + imgH;
-                const fz = { ...Z };
-                for (const s of bleedSides) fz[s] = BB[s];
-                const frame = intersectRect(fz, ib);
-                if (!frame) continue;
+                let pl = fit(Z, bleedSides, f, ha, va);
+                // Zone um ovh × Rahmengröße erweitern und neu einpassen; der Rahmen wächst mit, daher wenige Runden bis zum Fixpunkt
+                for (let it = 0; it < 4 && ovSides.length && pl.frame; it++) {
+                    const fw = pl.frame.right - pl.frame.left, fh = pl.frame.bottom - pl.frame.top, Zo = { ...Z };
+                    for (const s of ovSides) {
+                        const d = ovh * (s === 'left' || s === 'right' ? fw : fh);
+                        Zo[s] = s === 'top' || s === 'left' ? Math.max(PB[s], Z[s] - d) : Math.min(PB[s], Z[s] + d);
+                    }
+                    pl = fit(Zo, bleedSides, f, ha, va);
+                }
+                const { imgW, imgH, mx, my, mW, mH, ib, frame } = pl;
+                if (!frame || imgW > maxImgW + 1e-6) continue;
+                if (ovSides.length) {
+                    const a = overhangArea(TA, frame, ovh);
+                    if (ovSides.some(s => (s === 'top' || s === 'left' ? frame[s] < a[s] - 0.05 : frame[s] > a[s] + 0.05))) continue;
+                }
                 // Rahmenkante an Anschnitt-Seite muss den Bildanschnitt erreichen
                 if (bleedSides.some(s => (s === 'top' || s === 'left' ? frame[s] > BB[s] + 0.01 : frame[s] < BB[s] - 0.01))) continue;
                 const motifR = { left: mx, top: my, right: mx + mW, bottom: my + mH };
@@ -441,23 +469,36 @@ export function imageSetups(P, sc) {
     };
 
     const contain = sc.imageScales.contain, bleedS = sc.imageScales.bleed;
+    // Bild links/rechts: zusätzlich eine Zone so breit wie das größte Bild (minPpi, Satzspiegelhöhe), Rest für die Textspalte
+    const sideW = Math.min(mbw * maxImgW, taH * img.aspect * mbw / mbh) / (1 + ovh) - g / 2;
+    const sideSplits = [...sc.splits];
+    const fSide = sideW / taW;
+    if (fSide > 0.15 && fSide < 0.85 && sideSplits.every(f => Math.abs(f - fSide) > 0.02)) sideSplits.push(fSide);
+    // H14 (alles im Satzspiegel): Varianten ohne Anschnitt liegen schon in der Zone ⊂ Satzspiegel
+    const bleed = sc.bleed && scc.rules.H14?.enabled !== true;
     for (const topo of sc.topologies) {
         if (topo === 'overlay') {
+            // Text auf dem Bild braucht Freiflächen aus der Freistellung
+            if (img.rect) continue;
             const anchors = [['right', 'bottom'], ['left', 'bottom'], ['center', 'bottom']];
             push(topo, null, TA, TA, [], 'overlay', sc.imageScales.overlay, anchors);
             continue;
         }
-        for (const f of sc.splits) {
-            if (topo === 'imageLeft' || topo === 'imageRight') {
+        const side = topo === 'imageLeft' || topo === 'imageRight';
+        for (const f of side ? sideSplits : sc.splits) {
+            if (side) {
                 const left = topo === 'imageLeft';
-                const xs = snap(left ? TA.left + f * taW : TA.right - f * taW, g, TA.left);
+                // Zone aus der Bildgröße abrunden, damit das Bild bei minPpi hineinpasst
+                const zw = f === fSide ? Math.floor(f * taW / g + 1e-9) * g : null;
+                const xs = zw != null ? (left ? TA.left + zw : TA.right - zw) : snap(left ? TA.left + f * taW : TA.right - f * taW, g, TA.left);
                 const Z = left ? { ...TA, right: xs } : { ...TA, left: xs };
                 const C = left ? { ...TA, left: xs + gTI } : { ...TA, right: xs - gTI };
                 if (C.right - C.left < sc.measure.minWidth) continue;
                 const outer = left ? 'left' : 'right', inner = left ? 'right' : 'left';
                 // inner: Motivkante an der Zonengrenze → gleichmäßiger Abstand zur Textspalte
-                push(topo, f, Z, C, [], 'contain', contain, [[outer, 'center'], [outer, 'bottom'], [inner, 'bottom'], ['center', 'center']]);
-                if (sc.bleed) {
+                // outer-top: Platz unter dem Bild für Preis oder Logo
+                push(topo, f, Z, C, [], 'contain', contain, [[outer, 'top'], [outer, 'center'], [outer, 'bottom'], [inner, 'bottom'], ['center', 'center']]);
+                if (bleed) {
                     push(topo, f, { ...Z, [outer]: PB[outer] }, C, [outer], 'bleed', bleedS, [[inner, 'center'], [inner, 'bottom']]);
                     push(topo, f, { ...Z, [outer]: PB[outer], bottom: PB.bottom }, C, [outer, 'bottom'], 'bleed', bleedS, [[inner, 'top']]);
                 }
@@ -469,7 +510,7 @@ export function imageSetups(P, sc) {
                 if (C.bottom - C.top < 8) continue;
                 const outer = top ? 'top' : 'bottom', inner = top ? 'bottom' : 'top';
                 push(topo, f, Z, C, [], 'contain', contain, [['center', outer], ['left', outer], ['right', outer]]);
-                if (sc.bleed) push(topo, f, { ...Z, [outer]: PB[outer] }, C, [outer], 'bleed', bleedS, [['center', inner], ['right', inner]]);
+                if (bleed) push(topo, f, { ...Z, [outer]: PB[outer] }, C, [outer], 'bleed', bleedS, [['center', inner], ['right', inner]]);
             }
         }
     }
@@ -506,8 +547,20 @@ function blockBox(lines) {
     return unionRect(lines.filter(l => String(l.text).trim() !== '').map(lineRect));
 }
 
-/** Harte Vorprüfung ohne Scorer: Satzspiegel, Textabstände, Motivabstand, Headline zuerst (H11). Liefert Verstöße je Element-id. */
-export function prefilter(cand, P, { minGap = 1, textGap = 1, lead = null, rowOverlap = 0.3 } = {}) {
+/** Optionen für prefilter aus scoring: abgeschaltete Regeln (scoring.rules.Hx.enabled false) prüft auch die Vorprüfung nicht. */
+export function prefilterOptions(scoring, roles) {
+    const R = scoring.rules, on = k => R[k]?.enabled !== false;
+    return {
+        typeArea: on('H2'),
+        textGap: on('H9') ? 1 : 0,
+        minGap: on('H8') ? (R.H8?.minGap ?? 1) : 0,
+        lead: on('H11') ? leadRole(roles) : null,
+        rowOverlap: scoring.readingFlow.rowOverlap,
+    };
+}
+
+/** Harte Vorprüfung ohne Scorer: Satzspiegel (H2), Textabstände (H9), Motivabstand (H8), Headline zuerst (H11). Liefert Verstöße je Element-id. */
+export function prefilter(cand, P, { minGap = 1, textGap = 1, typeArea = true, lead = null, rowOverlap = 0.3 } = {}) {
     const TA = boundsToRect(P.fmt.typeArea);
     const bad = {};
     const tol = 0.05;
@@ -517,9 +570,10 @@ export function prefilter(cand, P, { minGap = 1, textGap = 1, lead = null, rowOv
             if (b.role !== lead && !zBefore(a.box, b.box, rowOverlap)) (bad[b.id] ||= []).push(`order:${a.id}`);
         }
     }
-    for (const t of cand.texts) {
+    if (typeArea) for (const t of cand.texts) {
         const b = t.box;
-        if (!b || b.top < TA.top - tol || b.left < TA.left - tol || b.bottom > TA.bottom + tol || b.right > TA.right + tol) (bad[t.id] ||= []).push('typeArea');
+        // unten zählt die letzte Grundlinie (wie H2)
+        if (!b || b.top < TA.top - tol || b.left < TA.left - tol || Math.max(...visLines(t).map(l => l.baseline)) > TA.bottom + tol || b.right > TA.right + tol) (bad[t.id] ||= []).push('typeArea');
     }
     for (let i = 0; i < cand.texts.length; i++) for (let j = i + 1; j < cand.texts.length; j++) {
         const a = cand.texts[i], b = cand.texts[j];
@@ -535,7 +589,7 @@ export function prefilter(cand, P, { minGap = 1, textGap = 1, lead = null, rowOv
                 if (!String(l.text).trim()) return false;
                 const r = lineRect(l);
                 if (rectDistance(r, pl.motifBox) >= minGap) return false;
-                return pl.motifRects.some(m => rectDistance(r, m) < minGap);
+                return anyCloser(r, pl.motifRects, minGap);
             });
             if (hit) (bad[t.id] ||= []).push('motif');
         }
@@ -571,93 +625,105 @@ export function candidatesForSetup(setup, P, sc, out, stats) {
     const Wc = C.right - C.left;
     const colWidths = setup.topo === 'overlay' ? [Wc, Wc * 0.75, Wc * 0.6, Wc * 0.5].map(w => snap(w, 0.5)) : [Wc];
     const price = freeEls[0] || null;
-    const ptv = price ? price.tvs[0] : null;
-    const pw = ptv ? ptv.maxW + 0.2 : 0;
     // Preis-Anker vor der Headline (Z-Muster) gar nicht erst erzeugen (H11)
     const scoring = scoringConfig(P.config);
     const lead = scoring.rules.H11?.enabled === false ? null : leadRole(P.config.roles);
     const leadIdx = price && lead && price.role !== lead ? stackEls.findIndex(T => T.role === lead) : -1;
 
-    for (const W of colWidths) {
-        for (const side of setup.topo === 'overlay' ? ['left', 'right'] : ['left']) {
-            const cl = side === 'left' ? C.left : C.right - W;
-            const cr = cl + W;
-            // Varianten je Stack-Element, letzte Stack-Zeile ggf. schmaler (Preis daneben)
-            const lastIdx = stackEls.length - 1;
-            const choices = stackEls.map((T, i) => {
-                const k = sc.variantsPerText[T.role] ?? sc.variantsPerText.default;
-                const res = pickVariants(T.tvs, W, k, T.role, ty).map(tv => ({ tv, narrow: false }));
-                if (i === lastIdx && price && W - pw - g >= sc.measure.minWidth) {
-                    for (const tv of pickVariants(T.tvs, W - pw - g, Math.max(1, k - 1), T.role, ty)) res.push({ tv, narrow: true });
-                }
-                return res;
-            });
-            if (choices.some(c => !c.length)) { stats.noVariant++; continue; }
-            // kartesisches Produkt der Stack-Varianten
-            let combos = [[]];
-            for (const c of choices) combos = combos.flatMap(prev => c.map(x => [...prev, x]));
-
-            for (const combo of combos) {
-                const narrow = combo.length && combo[combo.length - 1].narrow;
-                // Stack-Höhe (Zeilenboxen, Abstand g)
-                const rel = []; let h = 0;
-                combo.forEach(({ tv }, i) => {
-                    if (i) h += g;
-                    rel.push(h - tv.top);
-                    h += tv.bottom - tv.top;
+    // Preis in jeder gemessenen Größe (allow.pointSize, je Grad eine Variante); ohne Spielraum nur der Originalgrad
+    const priceTvs = price ? [...new Map(price.tvs.map(tv => [tv.pt, tv])).values()] : [null];
+    for (const ptv of priceTvs) {
+        const pw = ptv ? ptv.maxW + 0.2 : 0;
+        for (const W of colWidths) {
+            for (const side of setup.topo === 'overlay' ? ['left', 'right'] : ['left']) {
+                const cl = side === 'left' ? C.left : C.right - W;
+                const cr = cl + W;
+                // Varianten je Stack-Element, letzte Stack-Zeile ggf. schmaler (Preis daneben)
+                const lastIdx = stackEls.length - 1;
+                const choices = stackEls.map((T, i) => {
+                    const k = sc.variantsPerText[T.role] ?? sc.variantsPerText.default;
+                    const res = pickVariants(T.tvs, W, k, T.role, ty).map(tv => ({ tv, narrow: false }));
+                    if (i === lastIdx && price && W - pw - g >= sc.measure.minWidth) {
+                        for (const tv of pickVariants(T.tvs, W - pw - g, Math.max(1, k - 1), T.role, ty)) res.push({ tv, narrow: true });
+                    }
+                    return res;
                 });
-                const priceModes = price ? sc.priceAnchors.filter(a => (a === 'besideDesc') === !!narrow) : [null];
-                for (const pm of priceModes) {
-                    const inStack = pm === 'below' || pm === 'belowRight';
-                    const H = inStack ? h + g + (ptv.bottom - ptv.top) : h;
-                    for (const anchor of sc.stackAnchors) {
-                        let top;
-                        if (anchor === 'top') top = C.top;
-                        else if (anchor === 'bottom') top = C.bottom - H;
-                        else if (anchor === 'center') top = snap(C.top + (C.bottom - C.top - H) / 2, 0.5);
-                        else if (anchor === 'motifTop') {
-                            if (!pl?.motifBox) continue;
-                            const first = combo[0].tv, T0 = stackEls[0];
-                            // Versalhöhe der ersten Zeile = Motiv-Oberkante
-                            top = pl.motifBox.top - (first.fb - capOf(T0, first)) + first.top;
-                            if (Math.abs(top - C.top) < 0.3) continue;
-                        } else if (anchor === 'motifBottom') {
-                            if (pl?.ground == null) continue;
-                            // letzte Grundlinie des Stapels (bzw. des Preises darunter) = Standlinie/Motiv-Unterkante
-                            const li = combo.length - 1;
-                            top = pl.ground - (inStack ? h + g - ptv.top + ptv.lb : rel[li] + combo[li].tv.lb);
-                            if (Math.abs(top - (C.bottom - H)) < 0.3) continue;
-                        }
-                        stats.generated++;
-                        const texts = combo.map(({ tv }, i) => placeText(stackEls[i], tv, cl, rd(top + rel[i], 3), tv.W));
-                        if (price) {
-                            const last = texts[texts.length - 1];
-                            let px, py;
-                            const pBox = ptv.bottom - ptv.top;
-                            if (pm === 'below') { px = cl; py = top + h + g - ptv.top; }
-                            else if (pm === 'belowRight') { px = cr - pw; py = top + h + g - ptv.top; }
-                            else if (pm === 'cornerBR') { px = TA.right - pw; py = TA.bottom - ptv.bottom; }
-                            else if (pm === 'cornerBL') { px = TA.left; py = TA.bottom - ptv.bottom; }
-                            else if (pm === 'groundR' || pm === 'groundL') {
+                if (choices.some(c => !c.length)) { stats.noVariant++; continue; }
+                // kartesisches Produkt der Stack-Varianten
+                let combos = [[]];
+                for (const c of choices) combos = combos.flatMap(prev => c.map(x => [...prev, x]));
+
+                for (const combo of combos) {
+                    const narrow = combo.length && combo[combo.length - 1].narrow;
+                    // Stack-Höhe (Zeilenboxen, Abstand g)
+                    const rel = []; let h = 0;
+                    combo.forEach(({ tv }, i) => {
+                        if (i) h += g;
+                        rel.push(h - tv.top);
+                        h += tv.bottom - tv.top;
+                    });
+                    const priceModes = price ? sc.priceAnchors.filter(a => (a === 'besideDesc') === !!narrow) : [null];
+                    for (const pm of priceModes) {
+                        const inStack = pm === 'below' || pm === 'belowRight';
+                        const H = inStack ? h + g + (ptv.bottom - ptv.top) : h;
+                        // unten am Satzspiegel steht die letzte Grundlinie auf der Kante (Unterlänge im Rand), sonst die Zeilenbox
+                        const li = combo.length - 1;
+                        const desc = inStack ? ptv.bottom - ptv.lb : combo[li].tv.bottom - combo[li].tv.lb;
+                        const bottomTop = C.bottom - H + (C.bottom >= TA.bottom - 0.01 ? desc : 0);
+                        for (const anchor of sc.stackAnchors) {
+                            let top;
+                            if (anchor === 'top') top = C.top;
+                            else if (anchor === 'bottom') top = bottomTop;
+                            else if (anchor === 'center') top = snap(C.top + (C.bottom - C.top - H) / 2, 0.5);
+                            else if (anchor === 'motifTop') {
+                                if (!pl?.motifBox) continue;
+                                const first = combo[0].tv, T0 = stackEls[0];
+                                // Versalhöhe der ersten Zeile = Motiv-Oberkante
+                                top = pl.motifBox.top - (first.fb - capOf(T0, first)) + first.top;
+                                if (Math.abs(top - C.top) < 0.3) continue;
+                            } else if (anchor === 'motifBottom') {
                                 if (pl?.ground == null) continue;
-                                px = pm === 'groundR' ? cr - pw : cl;
-                                py = pl.ground - ptv.lb;
-                            } else if (pm === 'motifSide') {
-                                // auf der Standlinie direkt neben dem Motiv (Seite mit mehr Platz)
-                                if (pl?.ground == null || !pl.motifBox) continue;
-                                const gI = moduleMm(fmt, sc.textImageGap);
-                                const leftRoom = pl.motifBox.left - TA.left, rightRoom = TA.right - pl.motifBox.right;
-                                px = leftRoom >= rightRoom ? pl.motifBox.left - gI - pw : pl.motifBox.right + gI;
-                                py = pl.ground - ptv.lb;
-                            } else if (pm === 'besideDesc') { px = cr - pw; py = last.lines.filter(l => String(l.text).trim()).slice(-1)[0].baseline - ptv.lb; }
-                            if (pBox <= 0) continue;
-                            const pt = placeText(price, ptv, rd(px, 3), rd(py, 3), rd(pw, 3));
-                            if (leadIdx >= 0 && !zBefore(texts[leadIdx].box, pt.box, scoring.readingFlow.rowOverlap)) { stats.leadOrder++; continue; }
-                            texts.push(pt);
+                                // letzte Grundlinie des Stapels (bzw. des Preises darunter) = Standlinie/Motiv-Unterkante
+                                top = pl.ground - (inStack ? h + g - ptv.top + ptv.lb : rel[li] + combo[li].tv.lb);
+                                if (Math.abs(top - bottomTop) < 0.3) continue;
+                            }
+                            stats.generated++;
+                            const texts = combo.map(({ tv }, i) => placeText(stackEls[i], tv, cl, rd(top + rel[i], 3), tv.W));
+                            if (price) {
+                                const last = texts[texts.length - 1];
+                                let px, py;
+                                const pBox = ptv.bottom - ptv.top;
+                                if (pm === 'below') { px = cl; py = top + h + g - ptv.top; }
+                                else if (pm === 'belowRight') { px = cr - pw; py = top + h + g - ptv.top; }
+                                else if (pm === 'cornerBR') { px = TA.right - pw; py = TA.bottom - ptv.lb; }
+                                else if (pm === 'cornerBL') { px = TA.left; py = TA.bottom - ptv.lb; }
+                                else if (pm === 'groundR' || pm === 'groundL') {
+                                    if (pl?.ground == null) continue;
+                                    px = pm === 'groundR' ? cr - pw : cl;
+                                    py = pl.ground - ptv.lb;
+                                } else if (pm === 'motifSide') {
+                                    // auf der Standlinie direkt neben dem Motiv (Seite mit mehr Platz)
+                                    if (pl?.ground == null || !pl.motifBox) continue;
+                                    const gI = moduleMm(fmt, sc.textImageGap);
+                                    const leftRoom = pl.motifBox.left - TA.left, rightRoom = TA.right - pl.motifBox.right;
+                                    px = leftRoom >= rightRoom ? pl.motifBox.left - gI - pw : pl.motifBox.right + gI;
+                                    py = pl.ground - ptv.lb;
+                                } else if (pm === 'underImage') {
+                                    // unter dem sichtbaren Bild, bündig mit dessen Außenkante (Satzspiegelseite)
+                                    if (setup.topo !== 'imageLeft' && setup.topo !== 'imageRight' || !setup.image) continue;
+                                    const [, fl, fb, fr] = setup.image.frame;
+                                    px = setup.topo === 'imageLeft' ? Math.max(fl, TA.left) : Math.min(fr, TA.right) - pw;
+                                    py = fb + g - ptv.top;
+                                } else if (pm === 'besideDesc') { px = cr - pw; py = last.lines.filter(l => String(l.text).trim()).slice(-1)[0].baseline - ptv.lb; }
+                                if (pBox <= 0) continue;
+                                const pt = placeText(price, ptv, rd(px, 3), rd(py, 3), rd(pw, 3));
+                                if (leadIdx >= 0 && !zBefore(texts[leadIdx].box, pt.box, scoring.readingFlow.rowOverlap)) { stats.leadOrder++; continue; }
+                                texts.push(pt);
+                            }
+                            for (const T of fixedEls) texts.push(T.fixed);
+                            const cand = { setup, placed: pl, texts, params: { colW: rd(W, 2), side, anchor, price: pm, narrow: !!narrow } };
+                            out.push(cand);
                         }
-                        for (const T of fixedEls) texts.push(T.fixed);
-                        const cand = { setup, placed: pl, texts, params: { colW: rd(W, 2), side, anchor, price: pm, narrow: !!narrow } };
-                        out.push(cand);
                     }
                 }
             }
@@ -688,6 +754,7 @@ export function buildScene(cand, P) {
         images.push({
             id: P.img.id, role: 'image', frame: cand.setup.image.frame, imageBounds: cand.setup.image.imageBounds,
             effPpi: cand.setup.image.effPpi, motifRects: pl.motifRects, motifFullArea: pl.motifFullArea, features: pl.features,
+            ...(P.img.rect ? { frameVisible: true } : {}),
             ...(typeof P.img.ink === 'number' ? { ink: P.img.ink } : {}),
         });
     }
@@ -895,7 +962,8 @@ export function polygonJob(cand, elId, P, sc) {
     const g = moduleMm(P.fmt, sc.blockGap);
     const t = cand.texts.find(x => x.id === elId);
     const below = cand.texts.filter(x => x.id !== elId && x.box.top >= t.box.top && x.box.left < t.x + t.W && x.box.right > t.x);
-    const bottom = Math.min(TA.bottom, ...below.map(x => x.box.top - g));
+    // am Satzspiegel unten darf die Unterlänge der letzten Zeile in den Rand
+    const bottom = Math.min(TA.bottom + (t.tv.bottom - t.tv.lb), ...below.map(x => x.box.top - g));
     const R = { top: t.y, left: t.x, right: t.x + t.W, bottom };
     // Schmalere Polygonzeilen brauchen mehr Höhe als das Rechteck
     if (R.bottom - R.top < (t.tv.bottom - t.tv.top) * 1.5) return null;
@@ -948,7 +1016,10 @@ export function logoInfo(it, data, config, sc) {
     const vis = intersectRect(fr, ib) || ib;
     const iw = ib.right - ib.left, ih = ib.bottom - ib.top;
     const [mt, ml, mb, mr] = norm ? norm.motif : [0, 0, 1, 1];
-    const ink = intersectRect({ top: ib.top + mt * ih, left: ib.left + ml * iw, bottom: ib.top + mb * ih, right: ib.left + mr * iw }, vis) || vis;
+    // Tintenbox wie im Scorer (Vereinigung der platzierten Maskenzellen), sonst weicht H15 um Bruchteile einer Zelle ab
+    const placed = mask ? placeImageData(mask, null, { imageBounds: it.image.bounds, frameBounds: it.bounds, flip: it.image.flip }) : null;
+    const cellBox = placed?.motifRects?.length ? unionRect(placed.motifRects.map(r => intersectRect(r, vis)).filter(Boolean)) : null;
+    const ink = cellBox || intersectRect({ top: ib.top + mt * ih, left: ib.left + ml * iw, bottom: ib.top + mb * ih, right: ib.left + mr * iw }, vis) || vis;
     const minPpi = it.image.minPpi ?? allow.minPpi ?? config.minPpi ?? 200;
     const ppi = Array.isArray(it.image.effPpi) ? Math.min(...it.image.effPpi) : null;
     const maxScale = ppi ? ppi / minPpi : Infinity;
@@ -995,6 +1066,7 @@ function logoSceneImage(L, lg, P) {
  */
 export function logoPlacements(cand, L, P, sc) {
     const TA = boundsToRect(P.fmt.typeArea);
+    const corner = cornerRule(P);
     const g = moduleMm(P.fmt, sc.logo.gap), tol = 0.05;
     const texts = cand.texts.filter(t => t.box);
     const lines = texts.flatMap(t => visLines(t).map(lineRect));
@@ -1020,7 +1092,11 @@ export function logoPlacements(cand, L, P, sc) {
     for (const s of L.scales) {
         const w = (L.ink.right - L.ink.left) * s, h = (L.ink.bottom - L.ink.top) * s;
         let xs = [['orig', L.ink.left]], ys = [['orig', L.ink.top]];
-        if (L.move) {
+        if (L.move && corner) {
+            // H15: nur die vier Satzspiegelecken
+            xs = [['taL', TA.left], ['taR', TA.right - w]];
+            ys = [['taT', TA.top], ['taB', TA.bottom - h]];
+        } else if (L.move) {
             xs = [['taL', TA.left], ['taR', TA.right - w]];
             if (u) xs.push(['colL', u.left], ['colR', u.right - w]);
             if (mb) xs.push(['motifL', mb.left], ['motifR', mb.right - w]);
@@ -1037,6 +1113,16 @@ export function logoPlacements(cand, L, P, sc) {
     }
     return out;
 }
+
+/** H15 (Logo in einer Ecke), falls eingeschaltet: { prefer } */
+function cornerRule(P) {
+    const r = scoringConfig(P.config).rules.H15;
+    return r && r.enabled !== false ? { prefer: r.prefer || [] } : null;
+}
+
+const SLOT_SIDE = { taL: 'left', taR: 'right', taT: 'top', taB: 'bottom' };
+/** Liegt die Logo-Position auf einer bevorzugten Seite (H15.prefer)? */
+const preferredSlot = (slot, prefer) => slot.split('/').some(n => prefer.includes(SLOT_SIDE[n]));
 
 /**
  * Vorauswahl: Positionen nach Balance-Abweichung mit Logo (wie S5) sortiert,
@@ -1085,23 +1171,32 @@ export function refineLogos(cands, P, sc, stats = {}) {
     if (!P.logos?.length) return cands;
     const S = sc.logo;
     const sorted = [...cands].sort((a, b) => b.score - a.score);
-    const pick = new Set(sorted.slice(0, S.refine));
+    // je Preisgröße die volle Anzahl, sonst verdrängen die Varianten einander
+    const k = new Set(cands.map(c => c.texts.find(t => t.keep || P.byId.get(t.id)?.keep)?.tv?.pt).filter(v => v != null)).size || 1;
+    const pick = new Set(sorted.slice(0, S.refine * k));
     const perTopo = new Map();
     for (const c of sorted) {
         const n = perTopo.get(c.setup.topo) || 0;
-        if (n < S.perTopology) { pick.add(c); perTopo.set(c.setup.topo, n + 1); }
+        if (n < S.perTopology * k) { pick.add(c); perTopo.set(c.setup.topo, n + 1); }
     }
     stats.logoScored ??= 0;
     stats.logoNoFit ??= 0;
+    const corner = cornerRule(P);
     const out = [];
     for (const c of sorted.filter(x => pick.has(x))) {
         let cur = c;
         for (const L of P.logos) {
             let best = null;
-            for (const o of orderLogoPlacements(cur, L, logoPlacements(cur, L, P, sc), P, S.maxPlacements)) {
-                const lc = evaluate(withLogo(cur, o), P);
-                stats.logoScored++;
-                if (lc.valid && (!best || lc.score > best.score)) best = lc;
+            const opts = logoPlacements(cur, L, P, sc);
+            // H15.prefer: erst die bevorzugten Ecken, die übrigen nur, wenn dort keine gültige Position frei ist
+            const groups = corner?.prefer.length ? [opts.filter(o => preferredSlot(o.slot, corner.prefer)), opts.filter(o => !preferredSlot(o.slot, corner.prefer))] : [opts];
+            for (const g of groups) {
+                for (const o of orderLogoPlacements(cur, L, g, P, S.maxPlacements)) {
+                    const lc = evaluate(withLogo(cur, o), P);
+                    stats.logoScored++;
+                    if (lc.valid && (!best || lc.score > best.score)) best = lc;
+                }
+                if (best) break;
             }
             cur = best;
             if (!cur) break;
@@ -1173,7 +1268,7 @@ export function buildProblem(model, meas, imageData, config, sc, logoData = new 
             id: main.id, graphicId: main.image.id, path: main.image.path,
             aspect: (ib[3] - ib[1]) / (ib[2] - ib[0]),
             px: main.image.px, minPpi: main.image.minPpi ?? config.minPpi,
-            mask: imageData.mask, feat: imageData.feat, ink: imageData.ink, flip: main.image.flip || '',
+            mask: imageData.mask, feat: imageData.feat, ink: imageData.ink, flip: main.image.flip || '', rect: !!imageData.mask?.rect, crop: imageData.crop || null,
             norm: imageNorm(imageData.mask, imageData.feat, { flipH, flipV }),
         };
     }
@@ -1193,15 +1288,13 @@ export function solve(P, sc) {
     stats.setups = setups.length;
     stats.motifHidden = setups.motifHidden || 0;
     const scoring = scoringConfig(P.config);
-    const H8 = scoring.rules.H8;
-    const minGap = H8?.enabled === false ? 0 : (H8?.minGap ?? 1);
-    const lead = scoring.rules.H11?.enabled === false ? null : leadRole(P.config.roles);
+    const pfo = prefilterOptions(scoring, P.config.roles);
     const pass = [], near = [];
     for (const s of setups) {
         const raw = [];
         candidatesForSetup(s, P, sc, raw, stats);
         for (const c of raw) {
-            const bad = prefilter(c, P, { minGap, lead, rowOverlap: scoring.readingFlow.rowOverlap });
+            const bad = prefilter(c, P, pfo);
             const ids = Object.keys(bad);
             if (!ids.length) {
                 if (logoRoom(c, P, sc)) pass.push(c); else stats.logoNoRoom++;

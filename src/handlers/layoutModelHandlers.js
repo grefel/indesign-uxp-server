@@ -73,7 +73,7 @@ export const MEASURE_SNIPPET = `
                 }
             }
             function __variant(f, props) {
-                const t = f.texts.item(0);
+                const t = f.parentStory.texts.item(0);
                 for (const k of Object.keys(props)) t[k] = props[k];
             }
             const __lineArr = l => [l.contents, l.baseline, l.ascent, l.descent, l.x, l.width, l.paragraphEnd ? 1 : 0, l.hyphenated ? 1 : 0];
@@ -343,7 +343,7 @@ export class LayoutModelHandlers {
                 if (err) return { success: false, error: err };
                 const m = matchRole(__roleProps(frame).p, __rules);
                 const allow = (__roles[m.role] || {}).allow || {};
-                const ref = frame.characters.item(0).pointSize;
+                const ref = frame.parentStory.characters.item(0).pointSize;
                 const plan = planPointSizes(ref, ${JSON.stringify(sizes)}, allow);
                 if (!plan.ok.length) return { success: false, error: 'No allowed point size for role ' + m.role + ' (allowed ' + plan.range.join('..') + ' pt, rejected ' + plan.rejected.join(', ') + ')' };
                 const gb = frame.geometricBounds;
@@ -419,7 +419,7 @@ export class LayoutModelHandlers {
                 if (err) return { success: false, error: err };
                 const m = matchRole(__roleProps(frame).p, __rules);
                 const allow = (__roles[m.role] || {}).allow || {};
-                const ref = frame.characters.item(0).pointSize;
+                const ref = frame.parentStory.characters.item(0).pointSize;
                 const plan = planPointSizes(ref, ${JSON.stringify(sizes)}, allow);
                 if (!plan.ok.length) return { success: false, error: 'pointSize not allowed for role ' + m.role + ' (allowed ' + plan.range.join('..') + ' pt)' };
                 const out = [];

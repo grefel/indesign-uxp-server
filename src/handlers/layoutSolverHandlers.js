@@ -15,12 +15,12 @@ import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
 import { withMillimetersUnitsSnippet } from '../utils/geometryUtils.js';
 import { TEXT_HELPERS } from '../utils/textSnippets.js';
 import { loadConfig } from '../utils/layoutModel.js';
-import { getMotifMask, loadGray } from '../utils/imageMask.js';
+import { getMotifMask, loadGray, rectMask, cropNorm, clipToCrop } from '../utils/imageMask.js';
 import { getImageFeatures } from '../utils/imageFeatures.js';
-import { scoringConfig, leadRole, SOURCE_LABEL } from '../utils/layoutScore.js';
+import { scoringConfig, SOURCE_LABEL } from '../utils/layoutScore.js';
 import {
     solverConfig, measurePlan, planMeasureJobs, batchJobs, mergeMeasurements, buildProblem, solve,
-    polygonJobs, applyPolygonResult, prefilter, evaluate, refineLogos, selectDiverse, toSpec, validateSpec, compareApplied,
+    polygonJobs, applyPolygonResult, prefilter, prefilterOptions, evaluate, refineLogos, selectDiverse, toSpec, validateSpec, compareApplied,
 } from '../utils/layoutSolver.js';
 import { layoutModelCode, buildModel, MEASURE_SNIPPET } from './layoutModelHandlers.js';
 
@@ -58,7 +58,7 @@ export function measureBatchCode(batch) {
                     const err = __frameErr(frame);
                     if (err) { frames[job.id] = { id: job.id, error: err }; continue; }
                     const gb = frame.geometricBounds;
-                    const c0 = frame.characters.item(0);
+                    const c0 = frame.parentStory.characters.item(0);
                     const ref = c0.pointSize;
                     if (!frames[job.id]) {
                         frames[job.id] = {
@@ -72,8 +72,8 @@ export function measureBatchCode(batch) {
                         __prepare(dup);
                         __scale(dup, job.pt / ref);
                         __variant(dup, job.hyph.props);
-                        if (job.keep) dup.texts.item(0).noBreak = true;
-                        const d0 = dup.characters.item(0);
+                        if (job.keep) dup.parentStory.texts.item(0).noBreak = true;
+                        const d0 = dup.parentStory.characters.item(0);
                         const ld = __r(typeof d0.leading === 'number' ? d0.leading : d0.pointSize * d0.autoLeading / 100);
                         for (const w of job.widths) {
                             dup.geometricBounds = [gb[0], gb[1], gb[0] + 1000, gb[1] + w];
@@ -107,8 +107,8 @@ export function polygonBatchCode(jobs, hyphProps) {
                     const dup = frame.duplicate();
                     try {
                         __prepare(dup);
-                        __scale(dup, job.pt / frame.characters.item(0).pointSize);
-                        if (job.ld) dup.texts.item(0).leading = job.ld;
+                        __scale(dup, job.pt / frame.parentStory.characters.item(0).pointSize);
+                        if (job.ld) dup.parentStory.texts.item(0).leading = job.ld;
                         __variant(dup, job.props);
                         dup.paths.item(0).entirePath = job.points;
                         const ov = __oversetInfo(dup).oversetCharacters;
@@ -163,11 +163,11 @@ export function applyCode(specs, layerNames, hyphProps, { showFirstOnly = true }
                                     d.itemLayer = L;
                                     __srcLabel(src, d);
                                     __prepare(d);
-                                    const ref = d.characters.item(0).pointSize;
+                                    const ref = d.parentStory.characters.item(0).pointSize;
                                     if (t.pointSize && Math.abs(t.pointSize / ref - 1) > 1e-4) __scale(d, t.pointSize / ref);
-                                    if (t.leading && !t.leadingAuto) d.texts.item(0).leading = t.leading;
+                                    if (t.leading && !t.leadingAuto) d.parentStory.texts.item(0).leading = t.leading;
                                     if (t.hyphenation) __variant(d, __hyph[t.hyphenation] || {});
-                                    if (t.noBreak) d.texts.item(0).noBreak = true;
+                                    if (t.noBreak) d.parentStory.texts.item(0).noBreak = true;
                                     d.geometricBounds = t.frame;
                                     if (t.shape) d.paths.item(0).entirePath = t.shape;
                                     // Höhe auf Inhalt: Rundung kann die letzte Zeile in den Übersatz schieben
@@ -368,9 +368,15 @@ export class LayoutSolverHandlers {
             let imageData = null;
             if (imgItem?.image?.path && fs.existsSync(imgItem.image.path)) {
                 const file = imgItem.image.path;
-                imageData = { mask: null, feat: null, ink: null };
-                try { imageData.mask = await getMotifMask(file, { grid: scoringConfig(config).maskGrid }); } catch (e) { warnings.push(`mask: ${e.message}`); }
-                try { imageData.feat = await getImageFeatures(file); } catch (e) { warnings.push(`features: ${e.message}`); }
+                // Der sichtbare Ausschnitt der Vorlage begrenzt das Bild: der Solver zeigt nie mehr davon
+                const crop = cropNorm(imgItem.image.bounds, imgItem.bounds, imgItem.image.flip);
+                imageData = { mask: null, feat: null, ink: null, crop: cropNorm(imgItem.image.bounds, imgItem.bounds) };
+                if (config.imageCutout === false) imageData.mask = rectMask(crop);
+                else {
+                    try { imageData.mask = await getMotifMask(file, { grid: scoringConfig(config).maskGrid }); } catch (e) { warnings.push(`mask: ${e.message}`); }
+                    try { imageData.feat = await getImageFeatures(file); } catch (e) { warnings.push(`features: ${e.message}`); }
+                    Object.assign(imageData, clipToCrop(imageData.mask, imageData.feat, crop));
+                }
                 try { imageData.ink = await motifInk(file); } catch { /* Default aus Config */ }
                 if (Math.abs(imgItem.rot || 0) > 0.01 || Math.abs(imgItem.image.rot || 0) > 0.01) warnings.push('image is rotated; solver assumes 0°');
             } else if (imgItem) warnings.push('image link missing; image treated as fixed');
@@ -423,14 +429,13 @@ export class LayoutSolverHandlers {
                     const rejected = {};
                     const rej = k => { rejected[k] = (rejected[k] || 0) + 1; };
                     if (r?.success) {
-                        const scoring = scoringConfig(config), H8 = scoring.rules.H8;
-                        const lead = scoring.rules.H11?.enabled === false ? null : leadRole(config.roles);
+                        const pfo = prefilterOptions(scoringConfig(config), config.roles);
                         for (const o of r.out) {
                             const job = pj.find(j => j.id === o.id);
                             if (o.error) { rej('error'); continue; }
                             if (o.overset || !o.lines.length) { rej('overset'); continue; }
                             const c = applyPolygonResult(job.cand, job.elId, job, o);
-                            const bad = prefilter(c, P, { minGap: H8?.minGap ?? 1, lead, rowOverlap: scoring.readingFlow.rowOverlap });
+                            const bad = prefilter(c, P, pfo);
                             if (Object.keys(bad).length) { rej(`prefilter:${[...new Set(Object.values(bad).flat().map(x => x.split(':')[0]))].join('+')}`); continue; }
                             evaluate(c, P);
                             if (c.valid) polyValid.push(c); else rej(`rules:${[...new Set(c.violations.map(v => v.rule))].join('+')}`);
@@ -489,7 +494,7 @@ export class LayoutSolverHandlers {
             for (const c of out.valid) byTopo[c.setup.topo] = (byTopo[c.setup.topo] || 0) + 1;
             return formatResponse({
                 document: res.docName, config: cfg.file || cfg.source, sourceLayer,
-                units: 'mm, pt; score 0..1; breakdown S1..S10 (see score_layout)',
+                units: 'mm, pt; score 0..1; breakdown S1..S11 (see score_layout)',
                 proposals: specs.map((s, i) => compactResult(s, apply ? layerNames[i] : null, deviations[i])),
                 contactSheet: contact,
                 ...(hiddenLayers.length ? { hiddenLayers } : {}),

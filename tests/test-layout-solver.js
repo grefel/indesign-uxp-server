@@ -9,9 +9,10 @@ import { loadConfig, deepMerge } from '../src/utils/layoutModel.js';
 import {
     solverConfig, measurePlan, planMeasureJobs, batchJobs, mergeMeasurements, plannedSizes, textVariants, pickVariants, placeLines, imageNorm, imageSetups,
     buildProblem, buildScene, solve, selectDiverse, layoutDistance, motifPolygon, polygonJobs, applyPolygonResult,
-    toSpec, validateSpec, compareApplied, evaluate, rng, logoInfo,
+    toSpec, validateSpec, compareApplied, evaluate, rng, logoInfo, candidatesForSetup,
 } from '../src/utils/layoutSolver.js';
-import { PT_MM, zBefore, scoreLayout } from '../src/utils/layoutScore.js';
+import { PT_MM, zBefore, scoreLayout, scoringConfig } from '../src/utils/layoutScore.js';
+import { rectMask, cropNorm, clipToCrop } from '../src/utils/imageMask.js';
 
 let failed = 0;
 function test(name, fn) {
@@ -172,6 +173,109 @@ test('imageNorm/imageSetups: Motiv in Zone, Anschnitt erreicht Bildanschnitt, pp
     }
 });
 
+test('imageSetups: Bilder an Satzspiegellinien ragen genau imageOverhang × Rahmengröße hinaus, 0 = bündig', () => {
+    const TA = { top: 5, left: 5, bottom: 55, right: 70 };
+    // Überstand je Seite in Anteilen der Rahmengröße; nur Seiten ohne Anschnitt
+    const shares = (st, s) => {
+        const [t, l, b, r] = st.image.frame, w = r - l, h = b - t;
+        return { top: (TA.top - t) / h, left: (TA.left - l) / w, bottom: (b - TA.bottom) / h, right: (r - TA.right) / w }[s];
+    };
+    for (const ovh of [0.05, 0.1]) {
+        const set = imageSetups({ ...P, config: deepMerge(config, { scoring: { imageOverhang: ovh } }) }, sc);
+        let exact = 0;
+        for (const st of set) for (const s of ['top', 'left', 'bottom', 'right']) {
+            if (st.bleed.includes(s)) continue;
+            const x = shares(st, s);
+            assert.ok(x <= ovh + 0.003, `${st.key} ${s} ${x}`);
+            if (Math.abs(x - ovh) < 0.003) exact++;
+        }
+        assert.ok(exact > set.length / 2, `${exact} Seiten mit genau ${ovh}`);
+    }
+    const flush = imageSetups({ ...P, config: deepMerge(config, { scoring: { imageOverhang: 0 } }) }, sc);
+    for (const st of flush) for (const s of ['top', 'left', 'bottom', 'right']) if (!st.bleed.includes(s)) assert.ok(shares(st, s) <= 0.001, `${st.key} ${s}`);
+});
+
+test('imageCutout false: Rechteck-Bild ohne Freistellung – Rahmen = Ausschnitt, kein Overlay, Rahmen sichtbar', () => {
+    // Bounds [t, l, b, r]: Bild 20 breit, 40 hoch
+    assert.deepEqual(cropNorm([0, 0, 40, 20], [10, 5, 30, 20]), [0.25, 0.25, 1, 0.75]);
+    assert.deepEqual(cropNorm([0, 0, 40, 20], [10, 0, 30, 10], 'HORIZONTAL'), [0.5, 0.25, 1, 0.75]);
+    assert.deepEqual(cropNorm([0, 0, 40, 20], [-5, -5, 50, 50]), [0, 0, 1, 1]);
+    // Ausschnitt: mittlere Hälfte des Bildes in x
+    const cfg = deepMerge(config, { imageCutout: false });
+    const R = buildProblem(MODEL, MEAS, { mask: rectMask([0.25, 0, 0.75, 1]), feat: null, ink: 0.6 }, cfg, sc);
+    assert.equal(R.img.rect, true);
+    const set = imageSetups(R, sc);
+    assert.ok(set.length > 10);
+    assert.ok(!set.some(s => s.topo === 'overlay'));
+    for (const s of set) {
+        const [t, l, b, r] = s.image.frame, [it, il, ib, ir] = s.image.imageBounds, w = ir - il;
+        // Rahmen bleibt im Ausschnitt (x 25–75 %), auch wenn die Zone breiter ist
+        assert.ok(l >= il + 0.25 * w - 0.01 && r <= il + 0.75 * w + 0.01, `${s.key} frame ${l}..${r} crop ${il + 0.25 * w}..${il + 0.75 * w}`);
+        if (!s.bleed.length) assert.ok(Math.abs((r - l) / (b - t) - (0.5 * w) / (ib - it)) < 0.01, `${s.key} Seitenverhältnis`);
+    }
+    const res = solve(R, sc);
+    assert.ok(res.valid.length > 0, 'gültige Kandidaten');
+    const scene = buildScene(res.valid[0], R);
+    assert.equal(scene.images[0].frameVisible, true);
+});
+
+test('Bild links/rechts: Zone aus der Bildgröße, Bild oben in der Spalte, Preis underImage unter dem Bild', () => {
+    const cfg = deepMerge(config, { imageCutout: false });
+    // schmaler Ausschnitt (Hochformat wie ein Cover): Zone aus der Bildgröße schmaler als die festen Splits
+    const R = buildProblem(MODEL, MEAS, { mask: rectMask([0.3, 0, 0.7, 1]), feat: null, ink: 0.6 }, cfg, sc);
+    const set = imageSetups(R, sc).filter(s => s.topo === 'imageLeft' || s.topo === 'imageRight');
+    const extra = set.filter(s => !sc.splits.includes(s.split));
+    assert.ok(extra.length > 0, 'Split aus der Bildgröße');
+    for (const s of extra) assert.ok(s.Z.right - s.Z.left <= s.image.widthMm * (1 + scoringConfig(cfg).imageOverhang) + 0.01, `${s.key} Zone ≤ Bildbreite`);
+    assert.ok(set.some(s => s.anchor === 'left-top'), 'Anker oben');
+    const st = set.find(s => s.topo === 'imageLeft' && s.anchor === 'left-top');
+    const raw = [];
+    candidatesForSetup(st, R, sc, raw, { generated: 0, noVariant: 0, leadOrder: 0 });
+    const under = raw.filter(c => c.params.price === 'underImage');
+    assert.ok(under.length > 0, 'Kandidaten mit underImage');
+    for (const c of under) {
+        const p = c.texts.find(t => t.role === 'price');
+        assert.ok(p.box.top >= st.image.frame[2] - 0.01, 'Preis unter dem Bild');
+        assert.ok(Math.abs(p.x - Math.max(st.image.frame[1], R.fmt.typeArea[1])) < 0.01, 'bündig mit der Bildkante');
+    }
+    const other = imageSetups(R, sc).find(s => s.topo === 'imageTop');
+    const r2 = [];
+    candidatesForSetup(other, R, sc, r2, { generated: 0, noVariant: 0, leadOrder: 0 });
+    assert.ok(!r2.some(c => c.params.price === 'underImage'), 'underImage nur bei Bild links/rechts');
+});
+
+test('Ausschnitt der Vorlage: Freistellung auf den Ausschnitt beschnitten, Rahmen nie größer als der Ausschnitt', () => {
+    const crop = [0, 0, 1, 0.6];
+    const { mask, feat } = clipToCrop(fakeMask(), FEAT, crop);
+    assert.ok(mask.cells.length > 0 && mask.cells.every(c => c[5] <= 0.6 + 1e-9));
+    assert.ok(feat.motif[3] <= 0.6 && feat.ground === null);
+    assert.equal(clipToCrop(fakeMask(), FEAT, [0, 0, 1, 1]).feat, FEAT);
+    const R = buildProblem(MODEL, MEAS, { mask, feat, ink: 0.6, crop }, config, sc);
+    const set = imageSetups(R, sc);
+    assert.ok(set.length > 10);
+    for (const s of set) {
+        const [t, , b] = s.image.frame, [it, , ib] = s.image.imageBounds;
+        assert.ok(b <= it + 0.6 * (ib - it) + 0.01, `${s.key} Rahmen unten ${b} > Ausschnitt ${it + 0.6 * (ib - it)}`);
+        assert.ok(t >= it - 0.01);
+    }
+});
+
+test('Preisgröße: allow.pointSize als Bereich – nur größer, nur kleiner; Solver probiert jede Größe', () => {
+    assert.deepEqual(plannedSizes(10, { pointSize: [0, 0.3] }, 2), [10, 11.5, 13]);
+    assert.deepEqual(plannedSizes(10, { pointSize: [-0.3, 0] }, 2), [10, 8.5, 7]);
+    assert.deepEqual(plannedSizes(10, { pointSize: [0, 0] }, 2), [10]);
+    const cfg = deepMerge(config, { roles: { price: { allow: { pointSize: [0, 0.3] } } } });
+    const pl = measurePlan(cfg, sc);
+    const pj = planMeasureJobs(MODEL, pl).filter(j => j.id === 330);
+    assert.ok(pj.length === 3 && pj.every(j => j.widths.length === 1 && j.pt >= j.ref), 'Preis in 3 Größen ≥ Original');
+    const R = buildProblem(MODEL, fakeMeasure(pl), { mask: fakeMask(), feat: FEAT, ink: 0.6 }, cfg, sc);
+    const st = imageSetups(R, sc).find(s => s.topo === 'imageLeft');
+    const raw = [];
+    candidatesForSetup(st, R, sc, raw, { generated: 0, noVariant: 0, leadOrder: 0 });
+    const pts = new Set(raw.map(c => c.texts.find(t => t.role === 'price').tv.pt));
+    assert.equal(pts.size, 3, `Preisgrade ${[...pts]}`);
+});
+
 let RESULT;
 test('solve: Kandidaten erzeugt, gültige vorhanden, deterministisch', () => {
     RESULT = solve(P, sc);
@@ -191,9 +295,12 @@ test('Kandidaten: Preis einzeilig, Text im Satzspiegel, nicht im Motiv', () => {
         const price = c.texts.find(t => t.role === 'price');
         assert.equal(price.lines.filter(l => l.text.trim()).length, 1);
         for (const t of c.texts) for (const l of t.lines) {
-            assert.ok(l.top >= 5 - 0.06 && l.bottom <= 55 + 0.06 && l.x >= 5 - 0.06 && l.x + l.width <= 70 + 0.06);
+            // unten zählt die Grundlinie (H2)
+            assert.ok(l.top >= 5 - 0.06 && l.baseline <= 55 + 0.06 && l.x >= 5 - 0.06 && l.x + l.width <= 70 + 0.06);
         }
     }
+    // Unterlängen im unteren Rand kommen vor: Anker „bottom“ und Preis-Ecken setzen die Grundlinie auf die Kante
+    assert.ok(RESULT.valid.some(c => c.texts.some(t => t.lines.some(l => l.text.trim() && l.bottom > 55 + 0.06))));
 });
 
 test('Generator: Anker motifBottom setzt die letzte Grundlinie auf die Standlinie', () => {
@@ -348,17 +455,23 @@ function logoMask() {
 const PL = buildProblem({ ...MODEL, items: [...MODEL.items, LOGO] }, MEAS, { mask: fakeMask(), feat: FEAT, ink: 0.6 }, config, sc, new Map([[1184, { mask: logoMask(), feat: null, ink: 0.8 }]]));
 let RLOGO;
 
-test('logoInfo: Tintenbox aus der Maske, Skalierungen bis minPpi', () => {
+test('logoInfo: Tintenbox aus der Maske; Größe fest, mit allow.scale Skalierungen bis minPpi', () => {
     const L = PL.logos[0];
     assert.equal(PL.logos.length, 1);
     assert.ok(Math.abs(L.ink.left - (58.75 + 1.42)) < 0.01 && Math.abs(L.ink.right - (72.95 - 1.42)) < 0.01, JSON.stringify(L.ink));
-    assert.deepEqual(L.scales, [1, 0.85, 0.7, 1.15]);
-    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [220, 220] } }, null, config, sc).scales, [1, 0.85, 0.7]);
-    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [150, 150] } }, null, config, sc).scales, [0.7]);
+    // Standard: Logo behält seine Größe
+    assert.deepEqual(L.scales, [1]);
+    const sc1 = deepMerge(config, { roles: { logo: { allow: { scale: true } } } });
+    assert.deepEqual(logoInfo(LOGO, null, sc1, sc).scales, [1, 0.85, 0.7, 1.15]);
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [220, 220] } }, null, sc1, sc).scales, [1, 0.85, 0.7]);
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [150, 150] } }, null, sc1, sc).scales, [0.7]);
     // keine Stufe reicht: so weit verkleinern, dass minPpi erreicht wird
-    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [120, 120] } }, null, config, sc).scales, [0.6]);
+    assert.deepEqual(logoInfo({ ...LOGO, image: { ...LOGO.image, effPpi: [120, 120] } }, null, sc1, sc).scales, [0.6]);
     // ohne Maske: sichtbarer Bildbereich
     assert.equal(logoInfo(LOGO, null, config, sc).ink.left, 58.75);
+    // Merkmals-Motivbox (pixelgenau) weicht von den Maskenzellen ab: es zählen die Zellen wie im Scorer (H15)
+    const L2 = logoInfo(LOGO, { mask: logoMask(), feat: { motif: [0.107, 0.093, 0.893, 0.912] }, ink: 0.8 }, config, sc);
+    assert.ok(Math.abs(L2.ink.left - (58.75 + 1.42)) < 0.01 && Math.abs(L2.ink.top - (33.5 + 1.39)) < 0.01, JSON.stringify(L2.ink));
 });
 
 test('solve mit Logo: jedes Ergebnis hat das Logo im Satzspiegel, frei von Text und Motiv, ≥ 200 ppi, gültig', () => {
@@ -374,11 +487,17 @@ test('solve mit Logo: jedes Ergebnis hat das Logo im Satzspiegel, frei von Text 
         assert.ok(lg.ink.left >= 5 - 0.06 && lg.ink.top >= 5 - 0.06 && lg.ink.right <= 70 + 0.06 && lg.ink.bottom <= 55 + 0.06, JSON.stringify(lg.ink));
         for (const t of c.texts) for (const l of t.lines) if (l.text.trim()) assert.ok(dist(lg.ink, { top: l.top, bottom: l.bottom, left: l.x, right: l.x + l.width }) >= g - 1e-6);
         for (const m of c.placed.motifRects) assert.ok(dist(lg.ink, m) >= g - 1e-6);
-        assert.ok(lg.s <= 258 / 200 + 1e-6 && Math.min(...lg.effPpi) >= 200);
+        assert.equal(lg.s, 1);
+        assert.ok(Math.min(...lg.effPpi) >= 200);
         const r = scoreLayout(buildScene(c, PL));
         assert.equal(r.valid, true, JSON.stringify(r.violations));
         assert.ok(buildScene(c, PL).images.some(im => im.role === 'logo'));
+        // H15: Tintenbox in einer Satzspiegelecke
+        assert.ok(Math.min(Math.abs(lg.ink.left - 5), Math.abs(lg.ink.right - 70)) < 0.06 && Math.min(Math.abs(lg.ink.top - 5), Math.abs(lg.ink.bottom - 55)) < 0.06, JSON.stringify(lg.ink));
     }
+    // bevorzugt oben: unten nur, wenn oben keine gültige Position frei war
+    const top = RLOGO.valid.filter(c => Math.abs(c.logos[0].ink.top - 5) < 0.06).length;
+    assert.ok(top > 0 && top >= RLOGO.valid.length / 2, `${top} von ${RLOGO.valid.length} oben`);
     const again = solve(PL, sc);
     assert.equal(again.stats.valid, s.valid);
 });

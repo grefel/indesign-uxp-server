@@ -289,6 +289,60 @@ export function placementFromGeometry({ imageBounds, frameBounds, pageBounds = n
 }
 
 /**
+ * Sichtbarer Ausschnitt (Rahmen ∩ Bild) normiert 0..1 im Bildraum der Datei
+ * (Spiegelung zurückgerechnet) als [x0, y0, x1, y1]; ohne Schnitt das ganze Bild.
+ */
+export function cropNorm(imageBounds, frameBounds, flip = '') {
+    const ib = boundsToRect(imageBounds), v = intersectRect(ib, boundsToRect(frameBounds));
+    const w = ib.right - ib.left, h = ib.bottom - ib.top;
+    if (!v || !(w > 0) || !(h > 0)) return [0, 0, 1, 1];
+    const c = x => Math.max(0, Math.min(1, round(x, 5)));
+    let [x0, y0, x1, y1] = [c((v.left - ib.left) / w), c((v.top - ib.top) / h), c((v.right - ib.left) / w), c((v.bottom - ib.top) / h)];
+    const { flipH, flipV } = placementFromGeometry({ imageBounds, frameBounds, flip });
+    if (flipH) [x0, x1] = [1 - x1, 1 - x0];
+    if (flipV) [y0, y1] = [1 - y1, 1 - y0];
+    return [x0, y0, x1, y1];
+}
+
+/**
+ * Maske und Merkmale auf den Ausschnitt crop = [x0, y0, x1, y1] (normiert, Bildraum)
+ * beschneiden: Motivzellen außerhalb entfallen, Motiv- und Fokusrechteck werden
+ * geschnitten, eine Standlinie außerhalb entfällt. crop [0, 0, 1, 1] ändert nichts.
+ */
+export function clipToCrop(mask, feat, crop) {
+    const [cx0, cy0, cx1, cy1] = crop || [0, 0, 1, 1];
+    if (cx0 <= 0 && cy0 <= 0 && cx1 >= 1 && cy1 >= 1) return { mask, feat };
+    const cut = ([x0, y0, x1, y1]) => {
+        const r = [Math.max(x0, cx0), Math.max(y0, cy0), Math.min(x1, cx1), Math.min(y1, cy1)];
+        return r[2] > r[0] && r[3] > r[1] ? r : null;
+    };
+    let m = mask;
+    if (mask?.cells) {
+        const cells = mask.cells.map(([r, c, ...b]) => { const x = cut(b); return x ? [r, c, ...x] : null; }).filter(Boolean);
+        m = { ...mask, cells };
+    }
+    let f = feat;
+    if (feat?.motif) {
+        const motif = cut(feat.motif);
+        if (!motif) f = null;
+        else {
+            f = { ...feat, motif };
+            if (feat.focus?.region) { const r = cut(feat.focus.region); f.focus = r ? { ...feat.focus, region: r } : null; }
+            if (feat.ground) { const y = (feat.ground.p0[1] + feat.ground.p1[1]) / 2; if (y < cy0 || y > cy1) f.ground = null; }
+        }
+    }
+    return { mask: m, feat: f };
+}
+
+/**
+ * Maske ohne Bildanalyse (config.imageCutout: false): eine Motivzelle über dem
+ * Rechteck r = [x0, y0, x1, y1] (normiert, Bildraum). rect: true markiert sie.
+ */
+export function rectMask(r = [0, 0, 1, 1]) {
+    return { cols: 1, rows: 1, maskRows: ['#'], cells: [[0, 0, ...r]], rect: true };
+}
+
+/**
  * Motivrechtecke (mm) einer platzierten Maske, standardmäßig nur der
  * sichtbare Teil – Eingabe für checkRect().
  */
@@ -433,6 +487,43 @@ export function rectDistance(a, b) {
     const dx = Math.max(0, a.left - b.right, b.left - a.right);
     const dy = Math.max(0, a.top - b.bottom, b.top - a.bottom);
     return Math.hypot(dx, dy);
+}
+
+const CHUNK = 32;
+const chunkCache = new WeakMap();
+
+/**
+ * Rechtecke in Gruppen zu je 32 mit Hüllbox, Reihenfolge unverändert. Abstandssuchen
+ * überspringen ganze Gruppen, deren Hüllbox schon zu weit weg ist (der Abstand zur
+ * Hüllbox ist eine untere Schranke für jede enthaltene Zelle) – exakt, nur schneller.
+ * Gecacht je Array; die Arrays dürfen danach nicht mehr verändert werden.
+ */
+export function rectChunks(rects) {
+    const cached = chunkCache.get(rects);
+    if (cached) return cached;
+    const out = [];
+    for (let i = 0; i < rects.length; i += CHUNK) {
+        const part = rects.slice(i, i + CHUNK);
+        let top = Infinity, left = Infinity, bottom = -Infinity, right = -Infinity;
+        for (const r of part) {
+            if (r.top < top) top = r.top;
+            if (r.left < left) left = r.left;
+            if (r.bottom > bottom) bottom = r.bottom;
+            if (r.right > right) right = r.right;
+        }
+        out.push({ box: { top, left, bottom, right }, rects: part });
+    }
+    if (rects.length > CHUNK) chunkCache.set(rects, out);
+    return out;
+}
+
+/** Liegt eines der Rechtecke näher als gap an rect? (wie rects.some(m => rectDistance(rect, m) < gap)) */
+export function anyCloser(rect, rects, gap) {
+    for (const ch of rectChunks(rects)) {
+        if (rectDistance(rect, ch.box) >= gap) continue;
+        for (const m of ch.rects) if (rectDistance(rect, m) < gap) return true;
+    }
+    return false;
 }
 
 /** Länge der Vereinigung von Intervallen [a, b]. */

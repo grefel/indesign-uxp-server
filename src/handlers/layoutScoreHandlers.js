@@ -11,7 +11,7 @@ import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
 import { withMillimetersUnitsSnippet } from '../utils/geometryUtils.js';
 import { TEXT_HELPERS } from '../utils/textSnippets.js';
 import { loadConfig, matchRole, buildFormat } from '../utils/layoutModel.js';
-import { getMotifMask, loadGray } from '../utils/imageMask.js';
+import { getMotifMask, loadGray, rectMask, cropNorm, clipToCrop } from '../utils/imageMask.js';
 import { getImageFeatures } from '../utils/imageFeatures.js';
 import { scoreLayout, scoringConfig, colorInk, placeImageData, originalPairing, SOURCE_LABEL } from '../utils/layoutScore.js';
 import { ROLE_PROPS_SNIPPET } from './layoutModelHandlers.js';
@@ -36,11 +36,13 @@ async function motifInk(file, whiteThreshold = 250) {
 }
 
 /** Bilddaten je Linkdatei einmal laden (Maske, Merkmale, Tinte); Fehler → null + Warnung. */
-async function imageAssets(file, grid, warnings) {
+async function imageAssets(file, grid, warnings, { analyze = true } = {}) {
     const out = { mask: null, feat: null, ink: null };
     if (!file || !fs.existsSync(file)) { warnings.push(`Linked file not found: ${file}`); return out; }
-    try { out.mask = await getMotifMask(file, { grid }); } catch (e) { warnings.push(`Mask failed for ${file}: ${e.message}`); }
-    try { out.feat = await getImageFeatures(file); } catch (e) { warnings.push(`Features failed for ${file}: ${e.message}`); }
+    if (analyze) {
+        try { out.mask = await getMotifMask(file, { grid }); } catch (e) { warnings.push(`Mask failed for ${file}: ${e.message}`); }
+        try { out.feat = await getImageFeatures(file); } catch (e) { warnings.push(`Features failed for ${file}: ${e.message}`); }
+    }
     try { out.ink = await motifInk(file); } catch { /* Default aus Config */ }
     return out;
 }
@@ -145,6 +147,9 @@ export async function buildScenes(res, cfg, layers, { warnings = [] } = {}) {
 
     const assets = new Map();
     const scenes = {};
+    // Ausschnitt je Bilddatei auf der Quell-Ebene: Maske und Merkmale der Vorschläge darauf beschneiden (wie artwork_solve)
+    const srcCrop = new Map();
+    for (const it of items) if (it.img && it.props.layer === source && !srcCrop.has(it.img.path)) srcCrop.set(it.img.path, cropNorm(it.img.gb, it.gb, it.img.flip));
     for (const layer of layers) {
         const elements = [], images = [];
         for (const it of items.filter(i => i.props.layer === layer)) {
@@ -157,12 +162,18 @@ export async function buildScenes(res, cfg, layers, { warnings = [] } = {}) {
             if (it.img) {
                 const im = it.img;
                 if (Math.abs(im.rot || 0) > 0.01 || Math.abs(im.shear || 0) > 0.01) warnings.push(`${layer}: image ${it.id} rotated/sheared; motif positions approximate`);
-                if (!assets.has(im.path)) assets.set(im.path, await imageAssets(im.path, sc.maskGrid, warnings));
-                const a = assets.get(im.path);
-                const placed = placeImageData(a.mask, a.feat, { imageBounds: im.gb, frameBounds: it.gb, pageBounds: pb, flip: im.flip });
+                const role = it.role === 'unknown' ? 'image' : it.role;
+                // imageCutout: false – Bilder (nicht Logos) gelten als Rechteck ihres sichtbaren Ausschnitts
+                const rect = config.imageCutout === false && !(sc.rules.H13?.roles ?? ['logo']).includes(role);
+                const key = `${im.path}|${rect}`;
+                if (!assets.has(key)) assets.set(key, await imageAssets(im.path, sc.maskGrid, warnings, { analyze: !rect }));
+                const a = assets.get(key);
+                const clip = rect ? null : clipToCrop(a.mask, a.feat, srcCrop.get(im.path));
+                const mask = rect ? rectMask(cropNorm(im.gb, it.gb, im.flip)) : clip.mask;
+                const placed = placeImageData(mask, rect ? null : clip.feat, { imageBounds: im.gb, frameBounds: it.gb, pageBounds: pb, flip: im.flip });
                 images.push({
-                    id: it.id, role: it.role === 'unknown' ? 'image' : it.role, frame: it.gb, imageBounds: im.gb,
-                    effPpi: Array.isArray(im.eppi) ? im.eppi : null, ...placed, ...(a.ink !== null ? { ink: a.ink } : {}),
+                    id: it.id, role, frame: it.gb, imageBounds: im.gb,
+                    effPpi: Array.isArray(im.eppi) ? im.eppi : null, ...placed, ...(rect ? { frameVisible: true } : {}), ...(a.ink !== null ? { ink: a.ink } : {}),
                 });
             }
         }

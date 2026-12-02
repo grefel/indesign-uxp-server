@@ -24,6 +24,8 @@ export const DEFAULT_CONFIG = {
     edgeTolerance: 0.1,
     // Motiv darf vom Bildrahmen angeschnitten werden (safeCrop/H7 gilt weiter); false: Solver schneidet nicht, score_layout meldet H7
     allowMotifCut: true,
+    // Bilder freistellen (Motivmaske, Freiflächen, Merkmale); false: Bild = Rechteck des sichtbaren Ausschnitts, ohne Analyse (z. B. Cover, Fotos)
+    imageCutout: true,
     // Mindestanteil der Motivfläche (Maske), der im sichtbaren Bildbereich (Rahmen ∩ Seite) liegt (H12)
     minMotifVisible: 0.75,
     // Standardabstände = Basis (kleinster Seitenrand oder Zahl in mm) × Faktor
@@ -48,7 +50,7 @@ export const DEFAULT_CONFIG = {
         image: { rank: 2, readingOrder: null, allow: { move: true, resize: true, crop: true, scale: true, rotate: true, minPpi: 200 } },
         price: { rank: 3, readingOrder: 3, allow: { move: true, resize: true, keepTogether: true } },
         description: { rank: 4, readingOrder: 2, allow: { move: true, resize: true, reflow: true, hyphenation: true } },
-        logo: { rank: 5, readingOrder: null, allow: { move: true, scale: true, minPpi: 200 } },
+        logo: { rank: 5, readingOrder: null, allow: { move: true, scale: false, minPpi: 200 } },
     },
     // Zuordnungsregeln, erste passende gewinnt; alle Kriterien einer Regel müssen passen
     match: [
@@ -113,12 +115,114 @@ export function findConfigFile({ configPath = null, docPath = null, env = proces
 }
 
 /** Prüft eine (gemischte) Konfiguration; wirft mit verständlicher Meldung. */
+// ------------------------------------------------------------------ Gestaltung (design)
+
+/**
+ * Gestaltungsziele: Ziel (0..1) × Faktor × GOAL_SCALE = Gewicht des Kriteriums.
+ * Kriterien ohne Ziel haben feste Gewichte (DESIGN_FIXED_WEIGHTS), S7 kommt aus IMAGE_SHARE.
+ */
+export const GOALS = {
+    order: { label: 'Ordnung', hint: 'Kanten auf gemeinsamen Linien, Elemente an den Satzspiegelrändern', criteria: { S1: 1, S11: 0.5 } },
+    space: { label: 'Luft', hint: 'Abstände im Rhythmus, keine eingeklemmten Lücken, keine Löcher', criteria: { S2: 1, S6: 1 } },
+    proximity: { label: 'Nähe', hint: 'Texte stehen beieinander, mit Abstand zum Motiv', criteria: { S3: 1 } },
+    balance: { label: 'Gleichgewicht', hint: 'Schwerpunkt mittig, Blick des Motivs zum Text', criteria: { S5: 1, S10: 0.5 } },
+};
+// Ziele höchstens 0,5, damit „Bild groß“ (S7 = 1) deutlich stärker wiegen kann (Gewichte ≤ 1, nur Verhältnisse zählen)
+const GOAL_SCALE = 0.5;
+// S4 folgt fast nur der Bildgröße, S9 garantiert der Solver
+export const DESIGN_FIXED_WEIGHTS = { S4: 0, S8: 0.25, S9: 0 };
+/**
+ * Bildanteil: Zielbereich sichtbare Motivfläche / Satzspiegel (S7) und dessen Gewicht. Wie groß ein Bild
+ * werden kann, begrenzen Textplatz und Auflösung; „groß“ wiegt S7 deshalb stärker, statt das Ziel zu verschieben.
+ */
+export const IMAGE_SHARE = {
+    small: { range: [0.15, 0.3], weight: 0.25 },
+    medium: { range: [0.35, 0.55], weight: 0.25 },
+    large: { range: [0.35, 0.55], weight: 1 },
+};
+export const IMAGE_EDGES = ['typeArea', 'overhang', 'bleed'];
+export const LOGO_PLACES = ['top', 'corner', 'free'];
+// Preisgröße −1 … +1 → höchstens ±30 % Schriftgrad
+export const PRICE_SIZE_MAX = 0.3;
+export const DESIGN_DEFAULTS = {
+    imageCutout: true, imageShare: 'medium', imageEdge: 'bleed', motifCut: true, logo: 'top', priceSize: 0,
+    goals: { order: 1, space: 0.5, proximity: 0.5, balance: 0.5 },
+};
+
+/** Preisgröße −1 … +1 → roles.price.allow.pointSize (Bereich oder false). */
+export function priceSizeRange(v) {
+    const f = Math.round(Math.abs(v) * PRICE_SIZE_MAX * 100) / 100;
+    return !f ? false : v > 0 ? [0, f] : [-f, 0];
+}
+
+/**
+ * Übersetzt config.design (Einstellungen der Oberfläche) in die Fachschlüssel.
+ * Nur gesetzte design-Schlüssel wirken; sie gehen den Fachschlüsseln vor.
+ */
+export function applyDesign(cfg) {
+    const d = cfg.design;
+    if (d === undefined || d === null) return cfg;
+    if (!isObj(d)) throw new Error('config.design must be an object');
+    const bad = (k, allowed) => { throw new Error(`config.design.${k} must be ${allowed}`); };
+    // Abschnitte erst anlegen, wenn ein design-Schlüssel sie braucht
+    let sco = null, sol = null;
+    const scoring = () => (sco ||= cfg.scoring = isObj(cfg.scoring) ? { ...cfg.scoring } : {});
+    const solver = () => (sol ||= cfg.solver = isObj(cfg.solver) ? { ...cfg.solver } : {});
+    const rules = () => (scoring().rules = isObj(sco.rules) ? { ...sco.rules } : {});
+    if (d.imageCutout !== undefined) {
+        if (typeof d.imageCutout !== 'boolean') bad('imageCutout', 'true or false');
+        cfg.imageCutout = d.imageCutout;
+    }
+    if (d.imageShare !== undefined) {
+        if (!IMAGE_SHARE[d.imageShare]) bad('imageShare', `one of ${Object.keys(IMAGE_SHARE).join(', ')}`);
+        scoring().imageShare = { ...sco.imageShare, range: [...IMAGE_SHARE[d.imageShare].range] };
+    }
+    if (d.imageEdge !== undefined) {
+        if (!IMAGE_EDGES.includes(d.imageEdge)) bad('imageEdge', `one of ${IMAGE_EDGES.join(', ')}`);
+        const R = rules();
+        // typeArea: alles im Satzspiegel; overhang: über Satzspiegellinien hinaus (imageOverhang), nicht randabfallend
+        R.H14 = d.imageEdge !== 'bleed';
+        solver().bleed = d.imageEdge === 'bleed';
+        if (d.imageEdge === 'typeArea') sco.imageOverhang = 0;
+        else if (!(sco.imageOverhang > 0)) sco.imageOverhang = 0.05;
+    }
+    if (d.motifCut !== undefined) {
+        if (typeof d.motifCut !== 'boolean') bad('motifCut', 'true or false');
+        cfg.allowMotifCut = d.motifCut;
+    }
+    if (d.logo !== undefined) {
+        if (!LOGO_PLACES.includes(d.logo)) bad('logo', `one of ${LOGO_PLACES.join(', ')}`);
+        const R = rules();
+        R.H15 = d.logo === 'free' ? false : { ...(isObj(R.H15) ? R.H15 : {}), enabled: true, prefer: d.logo === 'top' ? ['top'] : [] };
+    }
+    if (d.priceSize !== undefined) {
+        if (typeof d.priceSize !== 'number' || !(d.priceSize >= -1 && d.priceSize <= 1)) bad('priceSize', 'a number from -1 (smaller) over 0 (fixed) to 1 (larger)');
+        const pr = cfg.roles?.price;
+        if (pr) cfg.roles = { ...cfg.roles, price: { ...pr, allow: { ...pr.allow, pointSize: priceSizeRange(d.priceSize) } } };
+    }
+    // Gewichte aus Zielen und Bildanteil (fehlende Werte: DESIGN_DEFAULTS)
+    if (d.goals !== undefined || d.imageShare !== undefined) {
+        if (d.goals !== undefined && !isObj(d.goals)) bad('goals', `an object { ${Object.keys(GOALS).join(', ')} } with values 0..1`);
+        for (const k of Object.keys(d.goals || {})) if (!GOALS[k]) bad('goals', `an object with keys ${Object.keys(GOALS).join(', ')} (unknown '${k}')`);
+        const g = { ...DESIGN_DEFAULTS.goals, ...d.goals };
+        const w = { ...DESIGN_FIXED_WEIGHTS, S7: IMAGE_SHARE[d.imageShare ?? DESIGN_DEFAULTS.imageShare].weight };
+        for (const [k, def] of Object.entries(GOALS)) {
+            if (typeof g[k] !== 'number' || !(g[k] >= 0 && g[k] <= 1)) bad(`goals.${k}`, 'a number between 0 and 1');
+            for (const [c, f] of Object.entries(def.criteria)) w[c] = Math.round(g[k] * f * GOAL_SCALE * 1000) / 1000;
+        }
+        scoring().weights = w;
+    }
+    return cfg;
+}
+
 export function validateConfig(cfg) {
+    applyDesign(cfg);
     const num = (v, label) => { if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`config.${label} must be a number >= 0`); };
     num(cfg.imageBleed, 'imageBleed');
     num(cfg.minPpi, 'minPpi');
     num(cfg.edgeTolerance, 'edgeTolerance');
     if (typeof cfg.allowMotifCut !== 'boolean') throw new Error('config.allowMotifCut must be true or false');
+    if (typeof cfg.imageCutout !== 'boolean') throw new Error('config.imageCutout must be true or false');
     if (!(typeof cfg.minMotifVisible === 'number' && cfg.minMotifVisible >= 0 && cfg.minMotifVisible <= 1)) throw new Error('config.minMotifVisible must be a fraction 0..1 (e.g. 0.75)');
     if (!isObj(cfg.roles)) throw new Error('config.roles must be an object { roleName: { rank, readingOrder, allow } }');
     for (const [name, def] of Object.entries(cfg.roles)) {
@@ -131,8 +235,9 @@ export function validateConfig(cfg) {
         if (Array.isArray(fl)) for (const r of fl) if (!cfg.roles[r]) throw new Error(`config.roles.${name}.readingOrderFlexible: unknown role '${r}'`);
         for (const k of ['pointSize', 'leading']) {
             const v = def.allow?.[k];
-            if (v !== undefined && v !== false && !(typeof v === 'number' && v >= 0 && v < 1)) {
-                throw new Error(`config.roles.${name}.allow.${k} must be a fraction 0..1 (e.g. 0.15 for ±15 %) or false`);
+            const range = Array.isArray(v) && v.length === 2 && v.every(x => typeof x === 'number') && v[0] > -1 && v[0] <= 0 && v[1] >= 0 && v[1] < 1;
+            if (v !== undefined && v !== false && !(typeof v === 'number' && v >= 0 && v < 1) && !range) {
+                throw new Error(`config.roles.${name}.allow.${k} must be a fraction 0..1 (e.g. 0.15 for ±15 %), a range [min, max] with -1 < min <= 0 <= max < 1 (e.g. [0, 0.3] = only larger) or false`);
             }
         }
     }
@@ -216,21 +321,29 @@ export function matchRole(p, rules) {
     return { role: 'unknown', rule: -1 };
 }
 
+/** Erlaubte Änderung als Bereich [min, max] (Anteile): Zahl f → [−f, f], Bereich unverändert, sonst [0, 0]. */
+export function fracRange(f) {
+    if (Array.isArray(f)) return [Math.min(0, f[0]), Math.max(0, f[1])];
+    return typeof f === 'number' && f > 0 ? [-f, f] : [0, 0];
+}
+
 /**
  * Erlaubte Schriftgrade gegenüber dem Referenzgrad ref (pt). Eigenständig für UXP.
- * allow.pointSize = Anteil (0.15 → ±15 %); fehlt er, ist nur ref erlaubt.
+ * allow.pointSize = Anteil (0.15 → ±15 %) oder Bereich [min, max] ([0, 0.3] → nur größer bis +30 %); fehlt er, ist nur ref erlaubt.
  * @returns {{ok:number[], rejected:number[], range:number[]}}
  */
 export function planPointSizes(ref, sizes, allow) {
-    const f = allow && typeof allow.pointSize === 'number' ? allow.pointSize : 0;
-    const lo = ref * (1 - f) - 0.005, hi = ref * (1 + f) + 0.005;
+    const ps = allow && allow.pointSize;
+    const fl = Array.isArray(ps) ? -ps[0] : typeof ps === 'number' ? ps : 0;
+    const fh = Array.isArray(ps) ? ps[1] : typeof ps === 'number' ? ps : 0;
+    const lo = ref * (1 - fl) - 0.005, hi = ref * (1 + fh) + 0.005;
     const ok = [], rejected = [];
     const list = sizes && sizes.length ? sizes : [ref];
     for (const s of list) {
         const v = Math.round(s * 100) / 100;
         if (v >= lo && v <= hi) { if (ok.indexOf(v) < 0) ok.push(v); } else rejected.push(v);
     }
-    return { ok, rejected, range: [Math.round(ref * (1 - f) * 100) / 100, Math.round(ref * (1 + f) * 100) / 100] };
+    return { ok, rejected, range: [Math.round(ref * (1 - fl) * 100) / 100, Math.round(ref * (1 + fh) * 100) / 100] };
 }
 
 // ------------------------------------------------------------------ Format

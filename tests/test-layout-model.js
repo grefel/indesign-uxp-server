@@ -12,6 +12,7 @@ import {
     matchRole, planPointSizes, buildFormat, physicalMargins, edgeSides, reachesBleed,
     pathAnchors, shapeFromPaths, normalizePolygon, polygonArea, polygonBounds,
     summarizeLines, tableRow, relativeLines, TABLE_COLS, parseWidths, resolveHyphenation, textColumnWidth,
+    applyDesign, priceSizeRange, DESIGN_DEFAULTS,
 } from '../src/utils/layoutModel.js';
 
 let failed = 0;
@@ -165,6 +166,41 @@ test('parseWidths / resolveHyphenation', () => {
     assert.deepEqual(resolveHyphenation(undefined, cfgDefaults).map(v => v.name), ['off', 'on', 'strict']);
     assert.deepEqual(resolveHyphenation(undefined, cfgDefaults, { single: true }), [{ name: 'asIs', props: {} }]);
     assert.throws(() => resolveHyphenation(['nix'], cfgDefaults), /Unknown hyphenation/);
+});
+
+test('design: Oberflächen-Einstellungen → Fachschlüssel, nur gesetzte Schlüssel wirken', () => {
+    const base = stripComments(DEFAULT_CONFIG);
+    const { design: _d, ...empty } = validateConfig(deepMerge(base, { design: {} }));
+    assert.deepEqual(validateConfig(deepMerge(base, {})), empty);
+    const c = validateConfig(deepMerge(base, { design: { imageCutout: false, imageShare: 'large', imageEdge: 'typeArea', motifCut: false, logo: 'free', priceSize: 1 } }));
+    assert.equal(c.imageCutout, false);
+    assert.equal(c.allowMotifCut, false);
+    assert.deepEqual(c.scoring.imageShare.range, [0.35, 0.55]);
+    assert.equal(c.scoring.weights.S7, 1);
+    assert.equal(c.scoring.rules.H14, true);
+    assert.equal(c.scoring.imageOverhang, 0);
+    assert.equal(c.solver.bleed, false);
+    assert.equal(c.scoring.rules.H15, false);
+    assert.deepEqual(c.roles.price.allow.pointSize, [0, 0.3]);
+    const o = validateConfig(deepMerge(base, { scoring: { imageOverhang: 0.1 }, design: { imageEdge: 'overhang', logo: 'corner' } }));
+    assert.equal(o.scoring.rules.H14, true);
+    assert.equal(o.scoring.imageOverhang, 0.1);
+    assert.equal(o.solver.bleed, false);
+    assert.deepEqual(o.scoring.rules.H15, { enabled: true, prefer: [] });
+    const b = validateConfig(deepMerge(base, { design: { imageEdge: 'bleed', logo: 'top' } }));
+    assert.equal(b.scoring.rules.H14, false);
+    assert.equal(b.solver.bleed, true);
+    assert.deepEqual(b.scoring.rules.H15.prefer, ['top']);
+    assert.deepEqual(priceSizeRange(0), false);
+    assert.deepEqual(priceSizeRange(-0.5), [-0.15, 0]);
+    // Ziele → Gewichte; Kriterien ohne Ziel fest
+    const g = validateConfig(deepMerge(base, { design: { goals: { order: 0.5, proximity: 0 } } }));
+    assert.deepEqual(g.scoring.weights, { S1: 0.25, S2: 0.25, S3: 0, S4: 0, S5: 0.25, S6: 0.25, S7: 0.25, S8: 0.25, S9: 0, S10: 0.125, S11: 0.125 });
+    assert.deepEqual(DESIGN_DEFAULTS.goals, { order: 1, space: 0.5, proximity: 0.5, balance: 0.5 });
+    assert.throws(() => validateConfig(deepMerge(base, { design: { imageShare: 'huge' } })), /imageShare must be one of small, medium, large/);
+    assert.throws(() => validateConfig(deepMerge(base, { design: { goals: { beauty: 1 } } })), /unknown 'beauty'/);
+    assert.throws(() => validateConfig(deepMerge(base, { design: { priceSize: 2 } })), /priceSize/);
+    assert.throws(() => applyDesign({ design: 'groß' }), /design must be an object/);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });
